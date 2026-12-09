@@ -4958,7 +4958,7 @@ class TestSchedulerArraysCacheBlockAlignment:
         [(False, False), (True, False)],
     )
     @pytest.mark.parametrize("model_type", ["qwen4_exp_text", "glm5_next"])
-    def test_sparse_hybrid_keeps_2048_without_sparse_native_path(
+    def test_sparse_hybrid_steps_2048_on_the_host_block_grid_without_native_path(
         self,
         mock_tokenizer,
         tmp_path,
@@ -4990,7 +4990,7 @@ class TestSchedulerArraysCacheBlockAlignment:
         try:
             assert scheduler._qwen35_prefill_floor == 0
             assert scheduler._prefill_step_size_for_progress(0, 4096) == 2048
-            assert scheduler.config.paged_cache_block_size == 2048
+            assert scheduler.config.paged_cache_block_size == 4096
         finally:
             scheduler.shutdown()
 

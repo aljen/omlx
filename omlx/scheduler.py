@@ -2211,12 +2211,14 @@ def _expected_chunk_len(step_size: int, remaining: int, kv_total: int, boundary_
 _HY_V4_PREFILL_FLOOR = 4096
 
 
-def _glm5_next_prefill_floor() -> int:
+def _glm5_next_prefill_floor(require_native_kernel: bool = True) -> int:
     """Return the wide-prefill floor for GLM-5.3 (0 when the host cannot use it).
 
     Wider chunks require the native sparse MLA path. NAX hosts also need the
     tensor-unit sparse MLA: its attention cost per query does not depend on
-    the chunk, so a wider chunk feeds the MoE more rows.
+    the chunk, so a wider chunk feeds the MoE more rows. Without
+    ``require_native_kernel`` the floor ignores whether the native sparse MLA
+    kernel loaded this start.
     """
     try:
         from .custom_kernels.attention import fast
@@ -2224,8 +2226,9 @@ def _glm5_next_prefill_floor() -> int:
         from .patches.glm_moe_dsa.sparse_mla_nax import nax_sparse_mla_available
         from .settings import get_system_memory
 
-        if not fast.is_native_available() or not fast.has_symbol(
-            "sparse_mla_attention"
+        if require_native_kernel and (
+            not fast.is_native_available()
+            or not fast.has_symbol("sparse_mla_attention")
         ):
             return 0
         if get_system_memory() < 64 * 1024**3:
@@ -2772,6 +2775,12 @@ class Scheduler:
         # prefill step changes cache-ON from one forward into multiple forwards.
         self._qwen35_prefill_floor = self._detect_qwen35_prefill_floor()
         self._qwen4_wide_prefill_step = self._detect_qwen4_wide_prefill_step()
+        # Every SSD block's signature carries the block size, so the block grid
+        # follows the host, not whether the native kernels loaded this start.
+        self._arrays_block_floor = max(
+            self._detect_qwen35_prefill_floor(require_native_kernel=False),
+            self._detect_qwen4_wide_prefill_step(require_native_kernel=False),
+        )
         # A narrow first chunk lets the next chunk's PLE gather overlap GPU
         # work, but with offloaded experts it costs one more full expert stream.
         self._qwen4_wide_first_chunk = bool(self._qwen4_wide_prefill_step) and (
@@ -3819,7 +3828,7 @@ class Scheduler:
                 else 0
             ),
             rotating_floor=self._qwen35_prefill_floor if wide else 0,
-            arrays_floor=max(self._qwen35_prefill_floor, self._qwen4_wide_prefill_step),
+            arrays_floor=self._arrays_block_floor,
         )
         if block_size != self.config.paged_cache_block_size:
             logger.info(
@@ -3843,7 +3852,7 @@ class Scheduler:
                 return 2 * pipeline.sequence_length
         return 0
 
-    def _detect_qwen35_prefill_floor(self) -> int:
+    def _detect_qwen35_prefill_floor(self, require_native_kernel: bool = True) -> int:
         """Return the wide-prefill floor for Qwen/GLM hybrid architectures."""
         try:
             causal_floor = self._detect_qwen35_ane_causal_prefill_floor()
@@ -3858,7 +3867,7 @@ class Scheduler:
             # Qwen3.5 gains under 2% and keeps the default chunk and block.
             is_qwen35_moe = model_type.startswith("qwen3_5_moe")
             is_qwen4 = is_qwen4_exp_model_type(model_type)
-            if is_qwen4:
+            if is_qwen4 and require_native_kernel:
                 from .custom_kernels.attention import fast
 
                 if not fast.is_native_available() or not fast.has_symbol(
@@ -3866,7 +3875,7 @@ class Scheduler:
                 ):
                     return 0
             if model_type.startswith("glm5_next"):
-                return _glm5_next_prefill_floor()
+                return _glm5_next_prefill_floor(require_native_kernel)
             if model_type.startswith("hy_v4"):
                 from .settings import get_system_memory
 
@@ -3915,7 +3924,9 @@ class Scheduler:
             logger.debug("qwen3_5 prefill floor probe failed", exc_info=True)
         return 0
 
-    def _detect_qwen4_wide_prefill_step(self) -> int:
+    def _detect_qwen4_wide_prefill_step(
+        self, require_native_kernel: bool = True
+    ) -> int:
         """Return the wide Qwen4-Exp prefill step (0 when the host cannot use it)."""
         try:
             model_type = str(getattr(self.model, "model_type", "") or "")
@@ -3929,7 +3940,7 @@ class Scheduler:
             from .custom_kernels.nax import is_nax_available
             from .settings import get_system_memory
 
-            if not (
+            if require_native_kernel and not (
                 fast.is_native_available()
                 and fast.has_symbol("sparse_gqa_attention")
             ):
