@@ -722,7 +722,15 @@ class _InflightStoreInfo:
     extra_keys: tuple[Any, ...] | None = None
     extra_key_token_start: int | None = None
     extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None
-    shared_prefix_len: int = 0  # Shared system-prefix tail the store also writes
+    tail_lens: tuple[int, ...] = ()  # Tails the store also writes beside its chain
+
+
+class _TailStore(NamedTuple):
+    tokens: list[int]
+    cache: list[Any]
+    model_cache_config: Any
+    provider: Any
+    shared: bool
 
 
 class _CacheKeys(NamedTuple):
@@ -3432,7 +3440,7 @@ class Scheduler:
         extra_key_token_start: int | None,
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None,
         hot_cache_write_back: bool = True,
-        system_store: tuple[list[int], list[Any], Any, Any] | None = None,
+        tail_stores: tuple["_TailStore", ...] = (),
         cache_token_start: int | None = None,
     ) -> None:
         """Run store_cache + paged_cache cleanup off the inference thread.
@@ -3496,11 +3504,11 @@ class Scheduler:
                     cache_token_start=cache_token_start,
                     _store_tail_terminal=store_tail_terminal,
                 )
-                if system_store is not None:
-                    # Before the release below, so the shared blocks stay pinned.
-                    self._store_system_prefix(
+                # Before the release below, so the shared blocks stay pinned.
+                for tail_store in tail_stores:
+                    self._store_tail(
                         request_id,
-                        system_store,
+                        tail_store,
                         extra_keys,
                         extra_key_token_start,
                         extra_key_ranges,
@@ -3517,53 +3525,76 @@ class Scheduler:
             if self.block_aware_cache is not None:
                 self.block_aware_cache.clear_request_entry(request_id)
 
-    def _prepare_system_prefix_store(
-        self, request: "Request", full_cache: list[Any]
-    ) -> tuple[list[int], list[Any], Any, Any] | None:
-        """Build the shared-tail payload (system prefix or branch point)."""
+    def _prepare_tail_stores(
+        self, request: "Request", full_cache: list[Any], stored_tokens: int
+    ) -> tuple["_TailStore", ...]:
+        """Build the tail payloads stored beside the request's own chain.
+
+        A shared tail (system prefix or branch point) serves other
+        conversations. The prompt-end tail is kept when the chain runs into
+        the output: a client that drops the reasoning from its next turn
+        diverges inside the output and resumes from the prompt end.
+        """
         snapshots = self._boundary_cache_snapshots.get(request.request_id) or {}
         ends = (
             getattr(request, "system_prefix_end", 0) or 0,
             getattr(request, "junction_end", 0) or 0,
         )
+        stores = []
         system_end = next((end for end in ends if end > 0 and end in snapshots), 0)
-        if system_end <= 0:
-            return None
+        if system_end > 0:
+            stores.append(
+                self._prepare_tail_store(request, full_cache, system_end, True)
+            )
+        prompt_end = getattr(request, "generation_prompt_start", 0) or 0
+        if (
+            0 < prompt_end < stored_tokens
+            and prompt_end in snapshots
+            and prompt_end not in ends
+        ):
+            stores.append(
+                self._prepare_tail_store(request, full_cache, prompt_end, False)
+            )
+        return tuple(store for store in stores if store is not None)
+
+    def _prepare_tail_store(
+        self, request: "Request", full_cache: list[Any], end: int, shared: bool
+    ) -> "_TailStore | None":
         try:
             override = self._get_boundary_store_override(
                 request.request_id,
-                list(request.prompt_token_ids[:system_end]),
-                system_tail=True,
+                list(request.prompt_token_ids[:end]),
+                stop_at_generation_prompt=False,
+                system_tail=shared,
             )
         except Exception as e:
-            logger.debug(
-                "Shared tail snapshot unavailable for %s: %s", request.request_id, e
-            )
+            logger.debug("Tail snapshot unavailable for %s: %s", request.request_id, e)
             return None
         if override is None:
             return None
         tokens, boundary_cache, model_cache_config, provider = override
-        if getattr(provider, "tail_terminal_token_count", None) != system_end:
+        if getattr(provider, "tail_terminal_token_count", None) != end:
             return None
-        return (
+        return _TailStore(
             tokens,
             self._merge_boundary_with_full_cache(boundary_cache, full_cache),
             model_cache_config or getattr(request, "_model_cache_config", None),
             provider,
+            shared,
         )
 
-    def _store_system_prefix(
+    def _store_tail(
         self,
         request_id: str,
-        system_store: tuple[list[int], list[Any], Any, Any],
+        tail_store: "_TailStore",
         extra_keys: tuple[Any, ...] | None,
         extra_key_token_start: int | None,
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None,
         hot_cache_write_back: bool,
     ) -> None:
-        """Store the shared tail (system prefix or branch point) by the request."""
-        tokens, cache, model_cache_config, provider = system_store
-        store_id = f"{request_id}#system"
+        """Store one tail beside the request's chain."""
+        tokens, cache, model_cache_config, provider, shared = tail_store
+        store_id = f"{request_id}#{'system' if shared else 'prompt'}"
         block_size = self.config.paged_cache_block_size
         grid = len(tokens) // block_size * block_size
         try:
@@ -3591,10 +3622,10 @@ class Scheduler:
                 extra_key_ranges=extra_key_ranges,
                 hot_cache_write_back=hot_cache_write_back,
                 _store_tail_terminal=True,
-                _store_shared_tail=True,
+                _store_shared_tail=shared,
             )
         except Exception as e:
-            logger.debug("Shared tail store failed for %s: %s", request_id, e)
+            logger.debug("Tail store failed for %s: %s", request_id, e)
         finally:
             table = (
                 self.paged_cache_manager.detach_block_table(store_id)
@@ -11560,7 +11591,7 @@ class Scheduler:
     _SSD_PREFETCH_MIN_BYTES = 256 * 1024**2
 
     def _restorable_prefix_len(
-        self, prompt_len: int, common: int, stored_len: int, shared_prefix_len: int
+        self, prompt_len: int, common: int, stored_len: int, tail_lens: tuple[int, ...]
     ) -> int:
         block = max(1, self.config.paged_cache_block_size)
         restorable = (common // block) * block
@@ -11578,9 +11609,7 @@ class Scheduler:
         )
         if ends_on_stored_tail:
             return common
-        if restorable < shared_prefix_len <= common:
-            return shared_prefix_len
-        return restorable
+        return max((n for n in tail_lens if restorable < n <= common), default=restorable)
 
     def _find_relevant_inflight_store(
         self,
@@ -11610,7 +11639,7 @@ class Scheduler:
                 ),
             )
             restorable = self._restorable_prefix_len(
-                len(prompt), common, len(info.tokens), info.shared_prefix_len
+                len(prompt), common, len(info.tokens), info.tail_lens
             )
             if not restorable:
                 continue
@@ -11738,7 +11767,7 @@ class Scheduler:
             _cache_keys(producer),
         )
         target = min(common, len(source) - 1)
-        restorable = self._restorable_prefix_len(len(prompt), target, len(source), 0)
+        restorable = self._restorable_prefix_len(len(prompt), target, len(source), ())
         return restorable if restorable - reusable >= block else 0
 
     def _prefill_tokens_before_publish(self, state: _PrefillState, length: int) -> int:
@@ -15798,8 +15827,10 @@ class Scheduler:
                                                 f"{len(intermediate_snapshots) if intermediate_snapshots else 0} "
                                                 f"intermediate snapshots)"
                                             )
-                                    system_store = self._prepare_system_prefix_store(
-                                        request, cache_to_store
+                                    tail_stores = self._prepare_tail_stores(
+                                        request,
+                                        cache_to_store,
+                                        len(token_sequence_to_store),
                                     )
                                 # Divergence probe (issues #1003, #2333):
                                 # record the exact token sequence submitted to
@@ -15832,10 +15863,10 @@ class Scheduler:
                                                     snapshot_cache
                                                 )
                                             )
-                                    if system_store is not None:
+                                    for tail_store in tail_stores:
                                         pre_eval_arrays.extend(
                                             self._collect_arrays_from_extracted_cache(
-                                                system_store[1]
+                                                tail_store.cache
                                             )
                                         )
                                 with self._phase_timer("store_cache_main_dispatch"):
@@ -15901,7 +15932,7 @@ class Scheduler:
                                         request.vlm_extra_key_token_start_for_cache,
                                         request.vlm_extra_key_ranges_for_cache,
                                         hot_cache_write_back,
-                                        system_store,
+                                        tail_stores,
                                         cache_token_start,
                                     )
                                 except BaseException:
@@ -15919,8 +15950,8 @@ class Scheduler:
                                         extra_key_ranges=(
                                             request.vlm_extra_key_ranges_for_cache
                                         ),
-                                        shared_prefix_len=(
-                                            len(system_store[0]) if system_store else 0
+                                        tail_lens=tuple(
+                                            len(store.tokens) for store in tail_stores
                                         ),
                                     )
                                 )
@@ -15936,7 +15967,7 @@ class Scheduler:
                                     request.vlm_extra_key_token_start_for_cache,
                                     request.vlm_extra_key_ranges_for_cache,
                                     hot_cache_write_back,
-                                    system_store,
+                                    tail_stores,
                                     cache_token_start,
                                 )
                             logger.debug(

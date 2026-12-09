@@ -1196,7 +1196,7 @@ class TestSchedulerAddRequest:
         self, mock_model, mock_tokenizer
     ):
         """A store longer than the prompt cannot serve it from a tail block,
-        unless the store also writes a shared prefix tail the prompt covers."""
+        unless the store also writes a tail the prompt covers."""
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
         scheduler.block_aware_cache = MagicMock()
         scheduler.config.paged_cache_block_size = 2048
@@ -1220,7 +1220,7 @@ class TestSchedulerAddRequest:
 
         assert scheduler._should_defer_for_cache_freshness(request) is False
         assert request.request_id not in scheduler._cache_freshness_waits
-        scheduler._inflight_store_info["req-prev"].shared_prefix_len = 900
+        scheduler._inflight_store_info["req-prev"].tail_lens = (900,)
         assert scheduler._should_defer_for_cache_freshness(request) is True
         future.result.assert_not_called()
 
