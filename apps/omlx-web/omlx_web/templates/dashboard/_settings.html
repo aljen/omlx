@@ -649,6 +649,22 @@
                                         </button>
                                     </div>
                                 </div>
+                                <!-- GPU temperature limit -->
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.resource.gpu_temperature_limit') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.resource.gpu_temperature_limit_description') }}</p>
+                                    </div>
+                                    <div class="flex items-center gap-1">
+                                        <input type="number"
+                                               x-model.number="globalSettings.memory.gpu_temperature_limit_c"
+                                               min="0"
+                                               max="110"
+                                               step="1"
+                                               class="w-20 px-2 py-1 text-xs border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent bg-white">
+                                        <span class="text-xs text-neutral-500">&deg;C</span>
+                                    </div>
+                                </div>
                                 <!-- Memory Limit (In-Memory Hot Cache) -->
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
                                     <div>
