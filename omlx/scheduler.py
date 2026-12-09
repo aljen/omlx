@@ -9295,13 +9295,25 @@ class Scheduler:
             getattr(sampling_params.compiled_grammar, "_omlx_has_thinking_phase", False)
             is True
         )
+        # A stop token inside the thinking block the prompt opened would end
+        # the turn with reasoning only; the processor masks it.
+        masks_stops = (
+            request is not None
+            and request.needs_think_prefix
+            and not sampling_params.ignore_eos
+        )
         if (
             grammar_allows_thinking
-            and sampling_params.thinking_budget is not None
             and request is not None
             and (
-                getattr(request, "needs_think_prefix", False)
-                or self._get_output_parser_thinking_end_text() is not None
+                masks_stops
+                or (
+                    sampling_params.thinking_budget is not None
+                    and (
+                        request.needs_think_prefix
+                        or self._get_output_parser_thinking_end_text() is not None
+                    )
+                )
             )
         ):
             request_think_end_id = getattr(request, "think_end_token_id", None)
@@ -9346,6 +9358,11 @@ class Scheduler:
                 )
                 if parser_trailing_ids is not None:
                     trailing_ids = parser_trailing_ids
+                tool_call_ids = (
+                    self._encode_thinking_marker(self.tokenizer.tool_call_start)
+                    if getattr(self.tokenizer, "has_tool_calling", False)
+                    else None
+                )
                 processor = ThinkingBudgetProcessor(
                     think_end_token_ids=think_end_ids,
                     budget=sampling_params.thinking_budget,
@@ -9354,6 +9371,12 @@ class Scheduler:
                     trailing_token_ids=trailing_ids,
                     token_to_piece=BudgetTokenPieces(self.tokenizer),
                     start_in_thinking=not optional_thinking,
+                    stop_token_ids=self._get_stop_tokens() if masks_stops else (),
+                    tool_call_start_id=(
+                        tool_call_ids[0]
+                        if tool_call_ids and len(tool_call_ids) == 1
+                        else None
+                    ),
                 )
                 logits_processors.append(processor)
 

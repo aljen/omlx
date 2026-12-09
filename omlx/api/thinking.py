@@ -605,26 +605,36 @@ class ThinkingBudgetProcessor:
     exceeded, forces the close-think token(s) one at a time, then becomes
     a no-op for the rest of generation.
 
+    While thinking is open it also masks ``stop_token_ids``: a stop token
+    there would end the turn with reasoning only, which a client reads as a
+    finished turn without an answer. A tool call opened inside the thinking
+    block may end the turn, so its start token lifts the mask.
+
     Handles both single-token and multi-token close-think sequences, and
     supports alternative think markers (e.g. ``<longcat_think>``).
 
     Args:
         think_end_token_ids: Token ID(s) for the close-think tag.
-        budget: Maximum number of thinking tokens before forcing close.
+        budget: Maximum number of thinking tokens before forcing close, or
+            None for no budget.
         think_start_token_ids: Token ID(s) for the open-think tag (re-entry detection).
         start_in_thinking: False when the model, not the prompt, opens
             thinking. Counting then starts after ``think_start_token_ids``.
+        stop_token_ids: Tokens that end the turn; masked while thinking.
+        tool_call_start_id: Token that opens a tool call.
     """
 
     def __init__(
         self,
         think_end_token_ids: List[int],
-        budget: int,
+        budget: int | None,
         think_start_token_ids: Optional[List[int]] = None,
         leading_token_ids: Optional[List[int]] = None,
         trailing_token_ids: Optional[List[int]] = None,
         token_to_piece: Optional[Callable[[int], str | bytes | None]] = None,
         start_in_thinking: bool = True,
+        stop_token_ids: Sequence[int] = (),
+        tool_call_start_id: int | None = None,
     ):
         self._think_end_ids = think_end_token_ids
         # Full force sequence: \n + </think> + \n\n (matches training pattern)
@@ -636,6 +646,9 @@ class ThinkingBudgetProcessor:
         self._budget = budget
         self._think_start_ids = think_start_token_ids or []
         self._token_to_piece = token_to_piece
+        self._stop_ids = sorted(stop_token_ids)
+        self._tool_call_start_id = tool_call_start_id
+        self._stop_bias = None
 
         # State
         self._thinking_tokens: int = 0
@@ -650,6 +663,7 @@ class ThinkingBudgetProcessor:
         self._recent_start_tokens: List[int] = []
         self._last_token_utf8_complete: bool = True
         self._pending_utf8: bytes = b""
+        self._tool_call_opened: bool = False
 
     def __call__(self, tokens, logits):
         """mlx-lm logits processor: (tokens, logits) -> logits."""
@@ -674,12 +688,12 @@ class ThinkingBudgetProcessor:
             return self._force_next_token(logits, mx)
 
         if self._waiting_utf8:
-            return logits
+            return self._mask_stops(logits, mx)
 
         # Resuming a dropped decode step repeats the same sampling position.
         if self._in_thinking and is_new_position:
             self._thinking_tokens += 1
-            if self._thinking_tokens >= self._budget:
+            if self._budget is not None and self._thinking_tokens >= self._budget:
                 if self._last_token_utf8_complete:
                     self._forcing = True
                     self._force_idx = 0
@@ -688,7 +702,20 @@ class ThinkingBudgetProcessor:
                 self._waiting_utf8 = True
                 self._recent_tokens = []
 
-        return logits
+        return self._mask_stops(logits, mx)
+
+    def _masking_stops(self) -> bool:
+        return bool(self._stop_ids) and self._in_thinking and not self._tool_call_opened
+
+    def _mask_stops(self, logits, mx):
+        if not self._masking_stops():
+            return logits
+        vocab = logits.shape[-1]
+        if self._stop_bias is None or self._stop_bias.shape[-1] != vocab:
+            bias = mx.zeros((vocab,), dtype=logits.dtype)
+            bias[mx.array(self._stop_ids)] = float("-inf")
+            self._stop_bias = bias
+        return logits + self._stop_bias
 
     def _update_state(self, token_id: int) -> None:
         """Update thinking state based on the last generated token."""
@@ -700,7 +727,11 @@ class ThinkingBudgetProcessor:
                 self._done = False
                 self._thinking_tokens = 0
                 self._recent_tokens = []
+                self._tool_call_opened = False
             return
+
+        if self._in_thinking and token_id == self._tool_call_start_id:
+            self._tool_call_opened = True
 
         if self._forcing:
             self._force_idx += 1
@@ -739,6 +770,7 @@ class ThinkingBudgetProcessor:
             self._done = False
             self._thinking_tokens = 0
             self._recent_tokens = []
+            self._tool_call_opened = False
 
     def _completes_think_start(self, token_id: int) -> bool:
         if not self._think_start_ids:
@@ -803,6 +835,7 @@ class ThinkingBudgetProcessor:
         "_recent_start_tokens",
         "_last_token_utf8_complete",
         "_pending_utf8",
+        "_tool_call_opened",
         "_accepted_up_to",
     )
 
@@ -831,10 +864,19 @@ class ThinkingBudgetProcessor:
                 # the next __call__ re-baselines from the history it sees.
                 delattr(self, name)
 
-    def inert_for(self, positions: int) -> bool:
-        """Whether the next ``positions`` calls leave every logit unchanged."""
+    def inert_for(self, positions: int, drafting: bool = False) -> bool:
+        """Whether the next ``positions`` calls leave every logit unchanged.
+
+        ``drafting`` asks for speculative draft positions only: the stop
+        mask matters only where tokens are accepted, since a drafted stop
+        token is rejected by the masked verify step.
+        """
         if self._forcing or self._waiting_utf8:
             return False
+        if not drafting and self._masking_stops():
+            return False
+        if self._budget is None:
+            return True
         if self._done:
             # A re-entry into thinking restarts the count at zero.
             return positions < self._budget
