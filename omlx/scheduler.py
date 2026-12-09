@@ -15706,6 +15706,18 @@ class Scheduler:
         for request_id in finished_ids:
             _mtp_priming.release_request(self.model, request_id)
             request = self.running.get(request_id)
+            if request is not None and request.prefill_started_at is not None:
+                prefill_done = request.generation_started_at or time.monotonic()
+                logger.info(
+                    "Request timing %s: queued %.1fs, prefill %.1fs "
+                    "(%d new of %d prompt tokens), %d output tokens",
+                    request_id,
+                    request.prefill_started_at - request.arrival_time,
+                    prefill_done - request.prefill_started_at,
+                    request.num_prompt_tokens - request.cached_tokens,
+                    request.num_prompt_tokens,
+                    request.num_output_tokens,
+                )
             finished_drafter = _block_drafter_for(self.model)
             if finished_drafter is not None:
                 keep = request is not None and _can_reuse_drafter_context(request)
