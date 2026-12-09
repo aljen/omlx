@@ -86,6 +86,14 @@ _SELECT_PROLOGUE = r"""
     threadgroup atomic_uint hist[256];
     threadgroup uint decided[2];
     threadgroup uint sg_counts[PER][TG / 32];
+    // A row within the block budget attends every token, in order. The
+    // branch is uniform: a threadgroup holds one row.
+    if (n <= uint(K)) {
+        for (uint t = tid; t < n * uint(R) + tail; t += TG) {
+            toks[t] = int(t);
+        }
+        return;
+    }
 
     uint keys[PER];
     for (uint j = 0; j < PER; ++j) {
@@ -227,10 +235,10 @@ def batched_rows_attention(
     ``queries`` ``[B, H, L, D]``. K/V are either unpadded per-request
     tensors or a shared ``[B, KVH, width, D]`` bank. In the shared layout
     sequence ``b`` starts at column ``paddings[b]`` and ends
-    ``tails[b]`` columns before ``width`` (0 when omitted). None when a row
-    is within budget on the standard path or the shape is unsupported.
-    Above the Metal selector limit, packed verification also handles rows
-    that attend every visible token.
+    ``tails[b]`` columns before ``width`` (0 when omitted). A row with at
+    most ``block_topk`` completed blocks attends every token. Above the Metal
+    selector limit, packed verification handles the batch. None for
+    per-request K/V below that limit, or when the shape is unsupported.
     """
     batch, heads, length, dim = queries.shape
     kv_heads = (keys[0] if isinstance(keys, tuple) else keys).shape[1]
@@ -260,7 +268,7 @@ def batched_rows_attention(
             scale,
         )
     signature = (block_topk, compress_ratio, per)
-    if min(blocks) <= block_topk or signature in _SELECT_FAILED:
+    if signature in _SELECT_FAILED:
         return None
     if isinstance(keys, tuple):
         return None
@@ -323,7 +331,7 @@ def batched_rows_attention(
             return None
         _SELECT_VALIDATED.add(signature)
     counts = [
-        block_topk * compress_ratio + k - b * compress_ratio
+        k if b <= block_topk else block_topk * compress_ratio + k - b * compress_ratio
         for b, k in zip(blocks, key_lens)
     ]
 
