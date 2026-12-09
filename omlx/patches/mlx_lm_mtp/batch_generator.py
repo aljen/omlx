@@ -1834,12 +1834,14 @@ def _apply_processors(processors, prev_tokens, logits_2d):
     return logits_2d
 
 
-def _live_processors(procs, positions: int):
+def _live_processors(procs, positions: int, drafting: bool = False):
     """Processors that can change logits within the next ``positions`` calls."""
     if not procs:
         return procs
     live = [
-        p for p in procs if not (hasattr(p, "inert_for") and p.inert_for(positions))
+        p
+        for p in procs
+        if not (hasattr(p, "inert_for") and p.inert_for(positions, drafting=drafting))
     ]
     return live or None
 
@@ -3489,7 +3491,7 @@ def _dspark_next_drafts(
     # distribution but must not advance the thinking budget (they would
     # count tokens that are only emitted if verified later). Checkpoint
     # before the loop and rewind after.
-    draft_procs = _live_processors(procs, depth)
+    draft_procs = _live_processors(procs, depth, drafting=True)
     snap = _snap_snapshotable(draft_procs)
 
     # Hosts whose next slot depends on the previous draft beyond an additive
@@ -3571,7 +3573,9 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
         previous = mx.concatenate([anchor.reshape(1) for anchor in anchors])
         greedy = all(_is_greedy(job[0]) and _proc_list(job[0]) is None for job in group)
         samplers = [_resolve_sampler(job[0]) for job in group]
-        procs = [_live_processors(_proc_list(job[0]), depth) for job in group]
+        procs = [
+            _live_processors(_proc_list(job[0]), depth, drafting=True) for job in group
+        ]
         snaps = [_snap_snapshotable(p) for p in procs]
         tokens, lps = [], []
         for idx in range(depth):
@@ -3694,7 +3698,7 @@ def _chain_next_drafts(
     if begin is not None:
         begin(state.mtp_cache, depth)
 
-    draft_procs = _live_processors(procs, depth)
+    draft_procs = _live_processors(procs, depth, drafting=True)
     is_greedy_draft = _is_greedy(gen_batch) and draft_procs is None
     sparse_k = _sparse_top_k(sampler) if draft_procs is None else 0
     coarse = (
@@ -3979,7 +3983,7 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
     mtp_logits = gen_batch.model.mtp_forward(hidden_at_main, next_ids, mtp_cache)
     mtp_logits_2d = mtp_logits[:, -1, :]
     # The seed draft is speculative — shape but do not count.
-    draft_procs = _live_processors(procs, 1)
+    draft_procs = _live_processors(procs, 1, drafting=True)
     snap = _snap_snapshotable(draft_procs)
     if draft_procs is not None:
         prev_with_main_and_next = mx.concatenate(
@@ -6179,7 +6183,7 @@ def _step_mtp(
     )
     mtp_logits_2d = mtp_logits[:, -1, :]
     # The draft is speculative — shape it but do not advance the budget.
-    draft_procs = _live_processors(procs, 1)
+    draft_procs = _live_processors(procs, 1, drafting=True)
     snap = _snap_snapshotable(draft_procs)
     if draft_procs is not None and prev_buf is not None:
         prev_with_next = mx.concatenate([prev_buf, _ensure_uint32(next_main_tok)])

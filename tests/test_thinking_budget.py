@@ -58,6 +58,27 @@ class TestThinkingBudgetProcessor:
             trailing_token_ids=trailing_ids,
         )
 
+    def test_stop_mask_lifts_at_a_tool_call_and_skips_drafts(self):
+        """A tool call opened while thinking may end the turn; drafts never
+        see the mask, since the verify step rejects a drafted stop token."""
+        stop_ids, tool_call_id = [7, 8], 58
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=None,
+            think_start_token_ids=[self.THINK_START_ID],
+            stop_token_ids=stop_ids,
+            tool_call_start_id=tool_call_id,
+        )
+
+        logits = proc(_make_tokens(10), _make_logits())
+        assert logits[0, stop_ids].tolist() == [float("-inf")] * 2
+        assert not proc.inert_for(4)
+        assert proc.inert_for(4, drafting=True)
+
+        logits = proc(_make_tokens(10, tool_call_id), _make_logits())
+        assert logits[0, stop_ids].tolist() == [0.0, 0.0]
+        assert proc.inert_for(4)
+
     # --- Budget enforcement ---
 
     def test_forces_end_token_when_budget_exceeded(self):
@@ -555,6 +576,34 @@ class TestParserBackedThinkingBudgetWiring:
             tokens.append(token)
             closes.append(mx.argmax(budget(tokens, zeros)).item() == 200007)
         assert closes == forced
+
+    def test_stop_tokens_cannot_end_the_turn_inside_prompt_opened_thinking(self):
+        """Without a budget, a stop token sampled inside the thinking block
+        the prompt opened would end the turn with reasoning only."""
+        scheduler = self._make_scheduler(None, {"<tool_call>": [58]})
+        scheduler.tokenizer.think_end_id = 42
+        scheduler.tokenizer.think_start_id = 41
+        scheduler.tokenizer.tool_call_start = "<tool_call>"
+        scheduler._get_stop_tokens = MagicMock(return_value={7, 8})
+        request = self._make_request()
+        request.sampling_params.thinking_budget = None
+
+        _, processors = scheduler._build_sampler_and_processors(
+            request.sampling_params, request
+        )
+        assert not any(isinstance(p, ThinkingBudgetProcessor) for p in processors)
+
+        request.needs_think_prefix = True
+        _, processors = scheduler._build_sampler_and_processors(
+            request.sampling_params, request
+        )
+        mask = next(p for p in processors if isinstance(p, ThinkingBudgetProcessor))
+        tokens = [1, 2, 41]
+        zeros = mx.zeros((1, 64))
+
+        assert mask(tokens, zeros)[0, [7, 8]].tolist() == [float("-inf")] * 2
+        tokens += [42]
+        assert mask(tokens, zeros)[0, [7, 8]].tolist() == [0.0, 0.0]
 
     def test_harmony_uses_parser_thinking_close_and_final_header(self):
         final_header = "<|start|>assistant<|channel|>final<|message|>"
