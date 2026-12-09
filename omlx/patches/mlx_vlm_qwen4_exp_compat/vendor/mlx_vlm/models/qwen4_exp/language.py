@@ -67,10 +67,8 @@ from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
 from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
-    _gather_dequant_affine_kv_rows,
     _portable_indexer_head_scores,
     _select_per_thread,
-    batched_causal_block_selection,
     batched_indexer_scores_exact,
     contiguous_causal_gathered_qsa,
     contiguous_causal_gathered_qsa_decode,
@@ -3454,90 +3452,101 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 else self.o_proj(output)
             )
 
-        # Each query sees its row's tokens up to itself.
+        # Past the batched kernels' range or with a quantized KV cache, each
+        # row runs the single-row path over its own tokens and its own bank.
         width = cache.index_offset
-        visible = mx.array(
-            [width - pad - tail - length + 1 for pad, tail in zip(paddings, tails)],
-            dtype=mx.int32,
-        )[:, None] + mx.arange(length, dtype=mx.int32)[None]
-        tokens, valid = batched_causal_block_selection(
-            index_queries,
-            pooled,
-            visible,
-            compress_ratio=ratio,
-            block_topk=indexer.block_topk,
-            indexer_head_dim=indexer.head_dim,
-        )
-        selected = tokens.shape[-1]
-        if cache._independent is None:
-            tokens = tokens + mx.array(paddings, dtype=mx.int32)[:, None, None]
-            gather = tokens.reshape(batch, 1, length * selected, 1)
-            if isinstance(cache, BatchQSAQuantizedKVCache) and (
-                cache.bits in (4, 8)
-                and cache.group_size == 64
-                and keys[0].shape[-1] == 8 * cache.bits
-                and queries.dtype in (mx.bfloat16, mx.float16)
-            ):
-                flat_tokens = tokens.reshape(batch, length * selected)
-                selected_keys = _gather_dequant_affine_kv_rows(
-                    keys, flat_tokens, out_dtype=queries.dtype
-                )
-                selected_values = _gather_dequant_affine_kv_rows(
-                    values, flat_tokens, out_dtype=queries.dtype
-                )
-            elif isinstance(cache, BatchQSAQuantizedKVCache):
-                selected_keys = mx.dequantize(
-                    *(mx.take_along_axis(p, gather, axis=2) for p in keys),
-                    group_size=cache.group_size,
-                    bits=cache.bits,
-                    dtype=queries.dtype,
-                )
-                selected_values = mx.dequantize(
-                    *(mx.take_along_axis(p, gather, axis=2) for p in values),
-                    group_size=cache.group_size,
-                    bits=cache.bits,
-                    dtype=queries.dtype,
-                )
+        dense_limit = indexer.token_budget + ratio - 1
+        index_keys = cache.index_keys
+        index_positions = cache.index_position_ids
+        row_index_queries = index_queries.transpose(0, 2, 1, 3)
+        quantized_cache = isinstance(cache, BatchQSAQuantizedKVCache)
+        kv_group_size = cache.group_size if quantized_cache else None
+        kv_bits = cache.bits if quantized_cache else None
+        rows = []
+        for b, (pad, tail) in enumerate(zip(paddings, tails)):
+            end = width - tail
+            past_len = end - pad - length
+            row_queries = queries[b : b + 1]
+            if quantized_cache:
+                row_keys = tuple(p[b : b + 1, :, pad:end] for p in keys)
+                row_values = tuple(p[b : b + 1, :, pad:end] for p in values)
+            elif cache._independent is not None:
+                row_keys = keys[b][:, :, : end - pad]
+                row_values = values[b][:, :, : end - pad]
             else:
-                selected_keys = mx.take_along_axis(keys, gather, axis=2)
-                selected_values = mx.take_along_axis(values, gather, axis=2)
-        else:
-
-            def gather_rows(rows):
-                return mx.concatenate(
-                    [
-                        mx.take(row, tokens[i].reshape(-1), axis=2)
-                        for i, row in enumerate(rows)
-                    ]
+                row_keys = keys[b : b + 1, :, pad:end]
+                row_values = values[b : b + 1, :, pad:end]
+            dense_rows = min(length, max(0, dense_limit - past_len))
+            if length > 1 and length - dense_rows == 1:
+                dense_rows -= 1  # Gathered QSA needs at least two query rows.
+            parts = []
+            if dense_rows:
+                dense_stop = past_len + dense_rows
+                if quantized_cache:
+                    dense_k = mx.dequantize(
+                        *(p[:, :, :dense_stop] for p in row_keys),
+                        group_size=kv_group_size,
+                        bits=kv_bits,
+                        dtype=queries.dtype,
+                    )
+                    dense_v = mx.dequantize(
+                        *(p[:, :, :dense_stop] for p in row_values),
+                        group_size=kv_group_size,
+                        bits=kv_bits,
+                        dtype=queries.dtype,
+                    )
+                else:
+                    dense_k = row_keys[:, :, :dense_stop]
+                    dense_v = row_values[:, :, :dense_stop]
+                parts.append(
+                    mx.fast.scaled_dot_product_attention(
+                        row_queries[:, :, :dense_rows],
+                        dense_k,
+                        dense_v,
+                        scale=self.scale,
+                        mask="causal",
+                    ).transpose(0, 2, 1, 3)
                 )
-
-            selected_keys = gather_rows(keys)
-            selected_values = gather_rows(values)
-        kv_heads, head_dim = selected_keys.shape[1], selected_keys.shape[-1]
-        if length == 1:
-            output = mx.fast.scaled_dot_product_attention(
-                queries,
-                selected_keys,
-                selected_values,
-                scale=self.scale,
-                mask=valid[:, None],
-            ).transpose(0, 2, 1, 3)
-        else:
-            # One query per SDPA batch entry, each over its own selected rows.
-            def per_query(rows):
-                return (
-                    rows.reshape(batch, kv_heads, length, selected, head_dim)
-                    .transpose(0, 2, 1, 3, 4)
-                    .reshape(batch * length, kv_heads, selected, head_dim)
+            if dense_rows < length:
+                row_pooled = pooled[b : b + 1, : (end - pad) // ratio]
+                kernel_args = dict(
+                    num_query_heads=self.num_attention_heads,
+                    num_key_value_heads=self.num_key_value_heads,
+                    head_dim=self.head_dim,
+                    indexer_head_dim=indexer.head_dim,
+                    compress_ratio=ratio,
+                    token_budget=indexer.token_budget,
+                    kv_group_size=kv_group_size,
+                    kv_bits=kv_bits,
                 )
-
-            output = mx.fast.scaled_dot_product_attention(
-                queries.transpose(0, 2, 1, 3).reshape(batch * length, -1, 1, head_dim),
-                per_query(selected_keys),
-                per_query(selected_values),
-                scale=self.scale,
-                mask=valid.reshape(batch * length, 1, 1, selected),
-            ).reshape(batch, length, -1, head_dim)
+                if length == 1:
+                    parts.append(
+                        contiguous_causal_gathered_qsa_decode(
+                            row_queries,
+                            row_keys,
+                            row_values,
+                            row_index_queries[b : b + 1],
+                            row_pooled,
+                            **kernel_args,
+                        )
+                    )
+                else:
+                    parts.append(
+                        contiguous_causal_gathered_qsa(
+                            row_queries[:, :, dense_rows:],
+                            row_keys,
+                            row_values,
+                            row_index_queries[b : b + 1, dense_rows:],
+                            index_keys[b : b + 1, pad:end],
+                            index_positions[..., b : b + 1, pad:end],
+                            index_key_norm=indexer.k_layernorm,
+                            apply_index_rope=indexer._apply_rope,
+                            pooled_index_keys=row_pooled,
+                            **kernel_args,
+                        )
+                    )
+            rows.append(mx.concatenate(parts, axis=1).reshape(1, length, -1))
+        output = mx.concatenate(rows, axis=0)
         output = output.reshape(batch, length, -1)
         return (
             _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
