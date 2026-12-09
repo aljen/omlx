@@ -1588,6 +1588,22 @@ def test_batch_gather_decode_verify_and_rollback_match_the_dense_path(
     assert pair.fast._omlx_last_prefill_gathered is True
 
 
+def test_batch_gather_rows_past_the_kernel_range_match_the_dense_path(monkeypatch):
+    """Rows the batched kernels cannot select (past their block limit) run the
+    single-row kernels over their own tokens, through decode, verify and a
+    ragged rollback."""
+    pair = _GatherPair(monkeypatch)
+    monkeypatch.setattr(
+        pair.language, "batched_rows_attention", lambda *args, **kwargs: None
+    )
+    for _ in range(3):
+        pair.step()
+    pair.step(length=3, target_verify=True)
+    pair.both(_ragged_rollback([3, 1, 2], 3))
+    pair.step(length=4, target_verify=True)
+    pair.step()
+
+
 @pytest.mark.parametrize("length", [1, 3])
 def test_batch_gather_reads_at_most_budget_plus_tail_keys(monkeypatch, length):
     pair = _GatherPair(monkeypatch)
@@ -2844,6 +2860,37 @@ def test_qwen4_quantized_batch_left_padded_decode_masks_padding(bits, monkeypatc
     diff = (out[1:] - ref).astype(mx.float32)
     rel_err = mx.linalg.norm(diff) / mx.linalg.norm(ref.astype(mx.float32))
     assert rel_err.item() < 0.01
+
+
+@pytest.mark.parametrize("length", [1, 3])
+@pytest.mark.parametrize("bits", [4, 8])
+def test_qwen4_quantized_batch_rows_past_the_budget_match_each_row_alone(
+    bits, length
+):
+    """A quantized batch runs each row over its own tokens and bank, past the
+    block budget too, as that row would run alone."""
+    attn, hidden = _quantized_qsa_attention(
+        32, 801 + bits, [3, 3, 2], head_dim=64, indexer_head_dim=32
+    )
+    rows = []
+    for prefix in (160, 96):
+        cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+        prompt = mx.random.normal((1, prefix, hidden)).astype(mx.bfloat16)
+        mx.eval(attn(prompt, mask="causal", cache=cache))
+        rows.append(cache)
+    solos = [row.extract(0) for row in rows]
+    batch = language.QSAQuantizedKVCache.merge(rows)
+    step = mx.random.normal((2, length, hidden)).astype(mx.bfloat16)
+    mask = language._create_qwen3_5_attention_mask(step, batch)
+    out = attn(step, mask=mask, cache=batch, target_verify=length > 1)
+    for row, solo in enumerate(solos):
+        ref = attn(
+            step[row : row + 1], mask="causal", cache=solo, target_verify=length > 1
+        )
+        mx.eval(out, ref)
+        diff = (out[row : row + 1] - ref).astype(mx.float32)
+        rel_err = mx.linalg.norm(diff) / mx.linalg.norm(ref.astype(mx.float32))
+        assert rel_err.item() < 1e-2, row
 
 
 @pytest.mark.parametrize("bits", [None, 4, 8])
