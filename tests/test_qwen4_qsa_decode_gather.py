@@ -350,6 +350,72 @@ def test_qwen4_decode_gather_stays_budget_bounded_at_long_cache(
     assert output.shape == (1, 1, 4, 8)
 
 
+def test_qwen4_banks_past_the_fused_selection_score_on_the_bank_kernel(monkeypatch):
+    """Past 32768 blocks the decode row and a verify window score the bf16 bank
+    with one kernel instead of an FP32 copy and GEMM, with the same bits."""
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import qsa_fast
+
+    mx.random.seed(31)
+    blocks = qsa_fast._BANK_SCORE_MAX_BLOCKS + 2
+    key_tokens = blocks * 4 + 3
+    rows = 3
+    queries = mx.random.normal((1, 4, rows, 8)).astype(mx.bfloat16)
+    keys = mx.random.normal((1, 2, key_tokens, 8)).astype(mx.bfloat16)
+    values = mx.random.normal((1, 2, key_tokens, 8)).astype(mx.bfloat16)
+    index_queries = mx.random.normal((1, rows, 2, 8)).astype(mx.bfloat16)
+    index_keys = mx.random.normal((1, key_tokens, 8)).astype(mx.bfloat16)
+    pooled = mx.random.normal((1, blocks, 8)).astype(mx.bfloat16)
+    geometry = dict(
+        num_query_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        indexer_head_dim=8,
+        compress_ratio=4,
+        token_budget=8,
+    )
+
+    def outputs():
+        decode = qsa_fast.contiguous_causal_gathered_qsa_decode(
+            queries[:, :, -1:],
+            keys,
+            values,
+            index_queries[:, -1:],
+            pooled,
+            **geometry,
+        )
+        verify = qsa_fast.contiguous_causal_gathered_qsa(
+            queries,
+            keys,
+            values,
+            index_queries,
+            index_keys,
+            mx.arange(key_tokens, dtype=mx.int32)[None],
+            index_key_norm=lambda value: value,
+            apply_index_rope=lambda value, _: value,
+            pooled_index_keys=pooled,
+            **geometry,
+        )
+        mx.eval(decode, verify)
+        return decode, verify
+
+    calls = []
+    bank_scores = qsa_fast._bank_indexer_scores
+
+    def tracked(*args):
+        calls.append(args[0].shape[1])
+        return bank_scores(*args)
+
+    monkeypatch.setattr(qsa_fast, "_bank_indexer_scores", tracked)
+    decode, verify = outputs()
+    assert calls == [1, rows]
+
+    monkeypatch.setattr(qsa_fast, "_bank_indexer_scores", lambda *args: None)
+    reference_decode, reference_verify = outputs()
+    assert mx.array_equal(decode, reference_decode).item()
+    assert mx.array_equal(verify, reference_verify).item()
+
+
 def test_qwen4_gathered_prefill_is_exact_across_uneven_query_chunks():
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp import qsa_fast
