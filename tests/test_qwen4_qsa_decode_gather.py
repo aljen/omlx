@@ -2120,9 +2120,13 @@ def test_batched_rows_attention_skips_selection_past_the_gpu_pipeline_limit():
     _assert_rows_match(out, inputs, paddings, width, TOPK)
 
 
-def test_batched_rows_attention_leaves_rows_within_the_block_budget():
-    inputs = _rows_inputs(2, 1, 400, seed=3)
-    assert _rows_attention(inputs, [0, 400 - 16 * RATIO], 400, 16) is None
+def test_batched_rows_attention_attends_every_token_of_rows_within_the_block_budget():
+    """A short row batched beside a long one stays on the kernels."""
+    paddings, width = [0, 400 - 16 * RATIO, 400 - 3 * RATIO - 2], 400
+    inputs = _rows_inputs(len(paddings), 2, width, seed=3)
+    out = _rows_attention(inputs, paddings, width, 16)
+    assert out is not None
+    _assert_rows_match(out, inputs, paddings, width, 16)
 
 
 @pytest.fixture
