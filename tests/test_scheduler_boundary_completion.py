@@ -289,15 +289,18 @@ def _tiny_rotating_model():
     )
 
 
-def _run_through_scheduler(scheduler, tokens, marker, request_id, system_end=0):
+def _run_through_scheduler(
+    scheduler, tokens, marker, request_id, system_end=0, max_tokens=1, persists=False
+):
     """Serve one request end to end: prefix lookup, prefill, decode, store."""
     request = Request(
         request_id=request_id,
         prompt=list(tokens),
-        sampling_params=SamplingParams(max_tokens=1, temperature=0),
+        sampling_params=SamplingParams(max_tokens=max_tokens, temperature=0),
     )
     scheduler.add_request(request)
     request.generation_prompt_start = marker
+    request.generation_prompt_persists = persists
     request.system_prefix_end = system_end
     for _ in range(50):
         scheduler.step()
@@ -510,6 +513,21 @@ def test_prefill_tail_reuse_matches_cold_forward(
         assert table is not None and table.num_tokens == 10
         assert remaining == [80, 81, 29]
         prefix.release_cache("probe")
+    finally:
+        scheduler.shutdown()
+
+
+def test_output_crossing_a_boundary_keeps_the_prompt_tail(mock_tokenizer, tmp_path):
+    """A stored chain that runs into the output keeps the prompt-end tail, so a
+    next turn without the reasoning resumes at the prompt end, not a block below."""
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    try:
+        prompt = list(range(3, 10))
+        request = _run_through_scheduler(
+            scheduler, prompt, 6, "turn-1", max_tokens=4, persists=True
+        )
+        assert len(prompt) + len(request.output_token_ids) > 8
+        _assert_restored_matches_cold(model, scheduler, prefix, prompt + [99, 98], 6)
     finally:
         scheduler.shutdown()
 
