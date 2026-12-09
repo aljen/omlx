@@ -758,6 +758,14 @@ class _FakeBenchEngine:
         )
 
 
+@pytest.fixture(autouse=True)
+def sharing(monkeypatch):
+    """Benchmark sharing on, as these tests expect, unless a test turns it off."""
+    settings = SimpleNamespace(usage=SimpleNamespace(share_benchmark_results=True))
+    monkeypatch.setattr("omlx.admin.benchmark.get_settings", lambda: settings)
+    return settings.usage
+
+
 class _FakeSettingsManager:
     def __init__(self, settings):
         self.settings = settings
@@ -803,6 +811,21 @@ class TestBenchmarkEngineSelection:
         with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
             await run_benchmark(run, pool)
         return run, pool
+
+    @pytest.mark.asyncio
+    async def test_sharing_off_keeps_results_local(self, sharing):
+        sharing.share_benchmark_results = False
+        upload = AsyncMock()
+        run = BenchmarkRun(
+            bench_id="bench-test",
+            request=BenchmarkRequest(model_id="test-model", prompt_lengths=[1024]),
+        )
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", upload):
+            await run_benchmark(run, _FakeBenchEnginePool())
+
+        assert run.status == "completed"
+        upload.assert_not_awaited()
+        assert run.upload_state["skipped_reason"] == "sharing_off"
 
     @pytest.mark.asyncio
     async def test_auto_uses_vlm_engine_for_vlm_mtp_with_drafter(self):

@@ -981,15 +981,23 @@ class UsageSettings:
     # Record hourly per-model serving aggregates to <base_path>/usage.sqlite3.
     # Turning this off stops recording; existing history is kept on disk.
     usage_history: bool = True
+    # Send finished benchmark results to the omlx.ai community leaderboard.
+    share_benchmark_results: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
-        return {"usage_history": self.usage_history}
+        return {
+            "usage_history": self.usage_history,
+            "share_benchmark_results": self.share_benchmark_results,
+        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> UsageSettings:
         """Create from dictionary."""
-        return cls(usage_history=data.get("usage_history", True))
+        return cls(
+            usage_history=data.get("usage_history", True),
+            share_benchmark_results=bool(data.get("share_benchmark_results", False)),
+        )
 
 
 @dataclass

@@ -29,6 +29,14 @@ from omlx.model_settings import ModelSettings
 
 
 @pytest.fixture(autouse=True)
+def sharing(monkeypatch):
+    """Benchmark sharing on, as these tests expect, unless a test turns it off."""
+    settings = SimpleNamespace(usage=SimpleNamespace(share_benchmark_results=True))
+    monkeypatch.setattr("omlx.admin.accuracy_benchmark.get_settings", lambda: settings)
+    return settings.usage
+
+
+@pytest.fixture(autouse=True)
 def _skip_hardware_probe(monkeypatch):
     monkeypatch.setattr(
         accuracy_benchmark,

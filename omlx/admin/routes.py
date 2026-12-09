@@ -893,6 +893,7 @@ class GlobalSettingsRequest(BaseModel):
 
     # Usage history settings
     usage_history: bool | None = None
+    share_benchmark_results: bool | None = None
 
     save_logs_to_disk: bool | None = None
 
@@ -5390,6 +5391,7 @@ def _global_settings_response(global_settings):
         },
         "usage": {
             "usage_history": global_settings.usage.usage_history,
+            "share_benchmark_results": global_settings.usage.share_benchmark_results,
         },
         "logging": {
             "save_to_disk": global_settings.logging.save_to_disk,
@@ -6190,6 +6192,10 @@ async def update_global_settings(
             # Disabling flushes to SQLite; keep that off the event loop.
             await asyncio.to_thread(history.set_enabled, request.usage_history)
         runtime_applied.append("usage_history")
+
+    if request.share_benchmark_results is not None:
+        global_settings.usage.share_benchmark_results = request.share_benchmark_results
+        runtime_applied.append("share_benchmark_results")
 
     if request.save_logs_to_disk is not None:
         global_settings.logging.save_to_disk = request.save_logs_to_disk

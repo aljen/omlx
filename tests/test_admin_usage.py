@@ -170,7 +170,10 @@ def test_global_settings_toggle_applies_at_runtime(client, tmp_path, monkeypatch
     monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
 
     current = asyncio.run(admin_routes.get_global_settings(is_admin=True))
-    assert current["usage"] == {"usage_history": True}
+    assert current["usage"] == {
+        "usage_history": True,
+        "share_benchmark_results": False,
+    }
 
     result = asyncio.run(
         admin_routes.update_global_settings(

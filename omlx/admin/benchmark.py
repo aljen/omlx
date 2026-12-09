@@ -32,6 +32,7 @@ from ..model_settings import (
     oq_a8_model_supported,
 )
 from ..prefill_helper.manager import PrefillHelperManager
+from ..settings import get_settings
 from ..utils.model_loading import dflash_draft_for
 from ..utils.proc_memory import get_lifetime_max_phys_footprint
 from ..utils.system_sampler import SystemSampler
@@ -2703,6 +2704,19 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 {
                     "type": "upload_skipped",
                     "reason": "splash",
+                    "features": run.feature_flags,
+                },
+            )
+            return
+
+        if not get_settings().usage.share_benchmark_results:
+            run.upload_state["phase"] = "skipped"
+            run.upload_state["skipped_reason"] = "sharing_off"
+            await _send_event(
+                run,
+                {
+                    "type": "upload_skipped",
+                    "reason": "sharing_off",
                     "features": run.feature_flags,
                 },
             )

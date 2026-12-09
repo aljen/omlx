@@ -18,6 +18,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from ..settings import get_settings
 from .accuracy_upload import build_upload_context, upload_intelligence_result
 from .external_api import (
     ExternalAPIClient,
@@ -488,10 +489,11 @@ async def run_accuracy_benchmark(
             # Snapshot the upload context (hardware, quantization, feature
             # flags, submission group). A failure here only disables the
             # community upload, never the benchmark itself.
-            try:
-                run.upload_ctx = build_upload_context(request, engine_pool)
-            except Exception as e:
-                logger.warning(f"Accuracy upload context unavailable: {e}")
+            if get_settings().usage.share_benchmark_results:
+                try:
+                    run.upload_ctx = build_upload_context(request, engine_pool)
+                except Exception as e:
+                    logger.warning(f"Accuracy upload context unavailable: {e}")
 
         # Phase 3: Run each benchmark
         run.phase = "evaluating"
