@@ -1681,6 +1681,42 @@ class TestPagedSSDCacheManagerWithMLX:
         finally:
             manager.close()
 
+    def test_restart_ranks_a_loaded_block_by_its_last_access(
+        self, tmp_path: Path, mock_mlx
+    ):
+        """A hit before a restart keeps the block off the eviction front."""
+        mx = mock_mlx
+        cache_dir = tmp_path / "ssd_cache"
+        old_hash = b"\xb0" + b"\x00" * 31
+        new_hash = b"\xb1" + b"\x00" * 31
+        for block_hash, written_at in ((old_hash, 100), (new_hash, 200)):
+            path = self._write_versioned_fixture_block(
+                cache_dir, mx, block_hash, num_layers=1, model_name="m"
+            )
+            os.utime(path, (written_at, written_at))
+
+        def start():
+            return PagedSSDCacheManager(
+                cache_dir=cache_dir,
+                max_size_bytes=1024**3,
+                expected_model_name="m",
+                expected_num_layers=1,
+                expected_block_size=256,
+            )
+
+        manager = start()
+        try:
+            assert manager.load_block(old_hash) is not None
+        finally:
+            manager.close()
+
+        manager = start()
+        try:
+            coldest = manager._directory_index.get_lru_entries(2)
+            assert [entry.block_hash for entry in coldest] == [new_hash, old_hash]
+        finally:
+            manager.close()
+
     def test_clear_removes_incompatible_scanned_files(self, tmp_path: Path, mock_mlx):
         """Global clear deletes compatible and incompatible tracked files."""
         mx = mock_mlx
