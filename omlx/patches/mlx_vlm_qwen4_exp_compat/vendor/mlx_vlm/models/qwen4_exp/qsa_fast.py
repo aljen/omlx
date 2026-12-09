@@ -1598,6 +1598,96 @@ def _gather_kv_rows_token_major(kv: mx.array, indices: mx.array) -> mx.array:
     return gathered.transpose(*axes)
 
 
+# Banks past the fused decode selection (32768 blocks, ~131k tokens) were
+# scored through an FP32 copy of the whole bank and an FP32 GEMM. One thread per
+# block reads the bf16 block once against every query row in threadgroup memory.
+_BANK_SCORE_MAX_BLOCKS = _DECODE_SELECT_MAX_PER_THREAD * _DECODE_SELECT_THREADS
+_BANK_SCORE_MAX_ROWS = 16
+_BANK_SCORE_THREADS = 256
+_BANK_SCORE_KERNEL = None
+_BANK_SCORE_SOURCE = r"""
+    // q: [L, H, D], bank: [N, D], counts: [L] visible blocks per row,
+    // meta: [N], divisor: [1]; out: [L, N] FP32.
+    threadgroup T qs[L * H * D];
+    const uint tid = thread_position_in_threadgroup.x;
+    for (uint i = tid; i < uint(L * H * D); i += threads_per_threadgroup.x) {
+        qs[i] = q[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint n = uint(meta[0]);
+    const uint j = thread_position_in_grid.x;
+    if (j >= n) return;
+    float acc[L * H];
+    for (int a = 0; a < L * H; ++a) acc[a] = 0.0f;
+    const device T* row = bank + size_t(j) * D;
+    for (int d = 0; d < D; ++d) {
+        const float kv = float(row[d]);
+        for (int a = 0; a < L * H; ++a) {
+            acc[a] = fma(float(qs[a * D + d]), kv, acc[a]);
+        }
+    }
+    const float div = divisor[0];
+    for (int l = 0; l < L; ++l) {
+        float total = 0.0f;
+        for (int h = 0; h < H; ++h) {
+            const float v = acc[l * H + h];
+            total += metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f);
+        }
+        out[size_t(l) * n + j] = int(j) < counts[l] ? total / div : -FLT_MAX;
+    }
+"""
+
+
+def _bank_indexer_scores(
+    queries: mx.array, pooled_keys: mx.array, visible_blocks: mx.array
+) -> mx.array | None:
+    """Block scores ``[1, L, N]`` of a bank past the fused selection, or None.
+
+    ``queries`` ``[1, L, H, D]``, ``pooled_keys`` ``[1, N, D]``; row ``l`` sees
+    its first ``visible_blocks[l]`` blocks, the rest score FP32 min as the MLX
+    masked path writes them.
+    """
+    global _BANK_SCORE_KERNEL
+    batch, rows, heads, dim = queries.shape
+    blocks = pooled_keys.shape[1]
+    if (
+        batch != 1
+        or blocks <= _BANK_SCORE_MAX_BLOCKS
+        or rows > _BANK_SCORE_MAX_ROWS
+        or pooled_keys.dtype != queries.dtype
+        or queries.dtype not in {mx.float16, mx.bfloat16}
+        or rows * heads * dim * 2 > 32768
+    ):
+        return None
+    if _BANK_SCORE_KERNEL is None:
+        _BANK_SCORE_KERNEL = mx.fast.metal_kernel(
+            name="omlx_qwen4_qsa_bank_scores",
+            input_names=["q", "bank", "counts", "meta", "divisor"],
+            output_names=["out"],
+            source=_BANK_SCORE_SOURCE,
+            ensure_row_contiguous=True,
+        )
+    divisor = _DECODE_SELECT_DIVISORS.get(dim)
+    if divisor is None:
+        divisor = mx.array([math.sqrt(dim)], dtype=mx.float32)
+        _DECODE_SELECT_DIVISORS[dim] = divisor
+    threads = _BANK_SCORE_THREADS
+    return _BANK_SCORE_KERNEL(
+        inputs=[
+            queries,
+            pooled_keys,
+            visible_blocks.astype(mx.int32).reshape(rows),
+            mx.array([blocks], dtype=mx.int32),
+            divisor,
+        ],
+        template=[("T", queries.dtype), ("L", rows), ("H", heads), ("D", dim)],
+        grid=(threads * (-(-blocks // threads)), 1, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(1, rows, blocks)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
 def _portable_indexer_head_scores(
     queries: mx.array,
     pooled_keys: mx.array,
@@ -2036,6 +2126,12 @@ def contiguous_causal_gathered_qsa_decode(
             compress_ratio=compress_ratio,
             mask_q_offset=key_tokens - 1,
         )
+    if block_scores is None and head_scores is None:
+        block_scores = _bank_indexer_scores(
+            index_queries,
+            pooled_index_keys,
+            mx.array([max_blocks], dtype=mx.int32),
+        )
     selected_tokens = None
     if block_scores is None:
         if head_scores is None:
@@ -2249,6 +2345,10 @@ def contiguous_causal_gathered_qsa(
                     head_dim=indexer_head_dim,
                     compress_ratio=ratio,
                     mask_q_offset=query_start + start,
+                )
+            if block_scores is None:
+                block_scores = _bank_indexer_scores(
+                    chunk_index_queries, pooled, complete_counts[0]
                 )
             if block_scores is None:
                 block_scores = _portable_indexer_scores(
