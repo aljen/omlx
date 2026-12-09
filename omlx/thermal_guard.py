@@ -55,7 +55,11 @@ _FLT = struct.unpack(">I", b"flt ")[0]
 
 
 class SmcGpuSensor:
-    """The hottest GPU (``Tg*``) temperature the SMC reports, read without root."""
+    """The GPU temperature the SMC reports, read without root.
+
+    The lowest valid ``Tg*`` reading: system monitors such as iStat Menus show
+    it, and under load it runs about 17 C below the hottest sensor.
+    """
 
     def __init__(self) -> None:
         self._connection: int | None = None
@@ -141,10 +145,10 @@ class SmcGpuSensor:
         return struct.unpack(">I", bytes(reply.data[:4]))[0] if reply else 0
 
     def read(self) -> float | None:
-        """The hottest valid GPU temperature in C, or None when none reads."""
+        """The lowest valid GPU temperature in C, or None when none reads."""
         if not self._opened:
             self._open()
-        hottest = None
+        coolest = None
         for key, size in self._keys:
             request = _KeyData(key=key, command=_READ_BYTES)
             request.key_info.data_size = size
@@ -154,8 +158,8 @@ class SmcGpuSensor:
             value = struct.unpack("<f", bytes(reply.data[:4]))[0]
             if value in _PLACEHOLDERS or not 0.0 < value < 140.0:
                 continue
-            hottest = value if hottest is None else max(hottest, value)
-        return hottest
+            coolest = value if coolest is None else min(coolest, value)
+        return coolest
 
 
 class ThermalGuard:
