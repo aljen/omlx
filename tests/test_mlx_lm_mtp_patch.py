@@ -4401,6 +4401,32 @@ def test_block_drafter_drops_predraft_when_verify_is_redrawn(monkeypatch, rows):
     assert "adopt" not in calls
 
 
+def test_block_drafter_predrafts_beside_a_verify_only_stop_mask(monkeypatch):
+    """A thinking stop mask shapes only verify rows, so it keeps pre-drafting."""
+    from omlx.api.thinking import ThinkingBudgetProcessor
+
+    prompt, limit = [1, 2], 12
+    standard = CapturingCountingModel()
+    standard._omlx_mtp_decode_enabled = False
+    expected, _ = generate(standard, [prompt], [limit])
+
+    model = _drafted_counting_model(4)
+    predrafts = []
+    monkeypatch.setattr(
+        model._omlx_drafter,
+        "predraft",
+        lambda *args: predrafts.append(1) and False,
+        raising=False,
+    )
+    mask = ThinkingBudgetProcessor(
+        think_end_token_ids=[63], budget=None, stop_token_ids=[62]
+    )
+    output, _ = generate(model, [prompt], [limit], processors=[[mask]])
+
+    assert output == expected
+    assert predrafts
+
+
 def test_block_drafter_skips_empty_draft_jobs_on_shared_commit_boundary():
     model = _drafted_counting_model(2)
     model._omlx_mtp_commit_align = 4

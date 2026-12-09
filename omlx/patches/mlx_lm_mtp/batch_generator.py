@@ -5457,7 +5457,7 @@ def _run_verify_cycle_chain(
     can_predraft = (
         drafter is not None
         and not copy_cycle
-        and procs is None
+        and _live_processors(procs, k + 1 + drafter.depth, drafting=True) is None
         and draft_jobs is None
         and commit_cache is None
         and not defer_commit
