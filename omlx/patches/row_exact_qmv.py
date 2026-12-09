@@ -591,9 +591,9 @@ def _plan(linear: nn.QuantizedLinear, x: mx.array, rows: int) -> _Plan | None:
 def quantized_linear(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
     """``linear(x)`` for ``x`` of shape [..., K], each row with one-row arithmetic.
 
-    Layouts the kernel does not cover (non-affine modes, other bit widths or
-    group sizes, more than MAX_ROWS rows) run one stock one-row call per row,
-    which is the serial decode call itself.
+    More than MAX_ROWS rows run the kernel in chunks of MAX_ROWS. Layouts the
+    kernel does not cover (non-affine modes, other bit widths or group sizes)
+    run one stock one-row call per row, which is the serial decode call itself.
     """
     lead = x.shape[:-1]
     rows = 1
@@ -602,12 +602,29 @@ def quantized_linear(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
     if rows <= 1:
         return linear(x)
     flat = x.reshape(rows, x.shape[-1])
+    if rows > MAX_ROWS and _kernel_supported(linear, x):
+        # Rows are independent, so chunks of MAX_ROWS keep each row's bits.
+        y = mx.concatenate(
+            [
+                _launch(linear, flat[start : start + MAX_ROWS])
+                for start in range(0, rows, MAX_ROWS)
+            ],
+            axis=0,
+        )
+        return y.reshape(*lead, -1)
     plan = _plan(linear, x, rows)
     if plan is None:
         y = mx.concatenate(
             [linear(flat[r : r + 1][None])[0] for r in range(rows)], axis=0
         )
         return y.reshape(*lead, -1)
+    return _launch(linear, flat, plan).reshape(*lead, -1)
+
+
+def _launch(linear: nn.QuantizedLinear, flat: mx.array, plan=None) -> mx.array:
+    rows = flat.shape[0]
+    if plan is None:
+        plan = _plan(linear, flat, rows)
     if plan.padding:
         flat = mx.pad(flat, [(0, plan.padding), (0, 0)])
     y = plan.kernel(
@@ -622,7 +639,7 @@ def quantized_linear(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
         y = y[:rows]
     if plan.bias:
         y = y + linear["bias"]
-    return y.reshape(*lead, -1)
+    return y
 
 
 class _GroupPlan:

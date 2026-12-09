@@ -77,6 +77,31 @@ def test_rows_equal_one_row_quantized_matmul(rows, k, n, bits, group_size):
     assert _bit_equal(row_exact_qmv.quantized_linear(linear, x), _serial(linear, x))
 
 
+@pytest.mark.parametrize(
+    "k, n, bits, group_size", [(2048, 4096, 8, 64), (2560, 1024, 5, 128)]
+)
+def test_rows_past_max_rows_run_the_kernel_bit_for_bit(
+    k, n, bits, group_size, monkeypatch
+):
+    """A batched verify window wider than MAX_ROWS keeps the kernel, not one
+    stock call per row."""
+    linear = _linear(k, n, bits, group_size, seed=k + n)
+    rows = 2 * row_exact_qmv.MAX_ROWS + 8
+    x = mx.random.normal((1, rows, k)).astype(mx.bfloat16)
+    expected = _serial(linear, x)
+    stock_calls = []
+    stock = nn.QuantizedLinear.__call__
+
+    def counted(module, *args, **kwargs):
+        stock_calls.append(1)
+        return stock(module, *args, **kwargs)
+
+    monkeypatch.setattr(nn.QuantizedLinear, "__call__", counted)
+    actual = row_exact_qmv.quantized_linear(linear, x)
+    assert stock_calls == []
+    assert _bit_equal(actual, expected)
+
+
 # Inkling 2 dense projections: in_proj (N >= 4096), k_proj, o_proj (K = 3072)
 # and a partial last column tile (N % 4).
 @pytest.mark.parametrize(
