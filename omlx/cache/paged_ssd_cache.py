@@ -3005,6 +3005,16 @@ class PagedSSDCacheManager(CacheManager):
                 )
                 return False
 
+    def _touch_block(self, block_hash: bytes) -> None:
+        self._index.touch(block_hash)
+        metadata = self._index.get(block_hash)
+        if metadata is None:
+            return
+        # The startup scan rebuilds LRU order from file mtimes. A block still
+        # waiting for its write has no file yet; the write stamps a fresh mtime.
+        with contextlib.suppress(OSError):
+            os.utime(metadata.file_path, (metadata.last_access, metadata.last_access))
+
     def _is_compatible_block(self, metadata: PagedSSDBlockMetadata) -> bool:
         """Return True when a block can be indexed for this manager."""
         if self._expected_model_name and metadata.model_name:
@@ -3746,7 +3756,7 @@ class PagedSSDCacheManager(CacheManager):
             and not replace_existing
             and self._is_compatible_block(indexed_metadata)
         ):
-            self._index.touch(block_hash)
+            self._touch_block(block_hash)
             self._stats["hits"] += 1
             return True
         if indexed_metadata is not None:
@@ -4414,7 +4424,7 @@ class PagedSSDCacheManager(CacheManager):
                 entry["layer_cache_types"],
             )
             if cache_data is not None:
-                self._index.touch(block_hash)
+                self._touch_block(block_hash)
                 self._stats["loads"] += 1
                 self._stats["hits"] += 1
                 self._stats["hot_cache_hits"] += 1
@@ -4434,7 +4444,7 @@ class PagedSSDCacheManager(CacheManager):
                 entry["layer_cache_types"],
             )
             if cache_data is not None:
-                self._index.touch(block_hash)
+                self._touch_block(block_hash)
                 self._stats["loads"] += 1
                 self._stats["hits"] += 1
                 self._stats["hot_cache_hits"] += 1
@@ -4510,9 +4520,7 @@ class PagedSSDCacheManager(CacheManager):
                 return None
 
             # Update access time
-            self._index.touch(block_hash)
-            with contextlib.suppress(OSError):
-                os.utime(file_path, None)
+            self._touch_block(block_hash)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
@@ -4598,7 +4606,7 @@ class PagedSSDCacheManager(CacheManager):
                 "layer_meta_states": blk_meta.layer_meta_states,
             }
 
-            self._index.touch(block_hash)
+            self._touch_block(block_hash)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
             self._stats["hot_cache_hits"] += 1
@@ -4635,7 +4643,7 @@ class PagedSSDCacheManager(CacheManager):
                 "layer_meta_states": blk_meta.layer_meta_states,
             }
 
-            self._index.touch(block_hash)
+            self._touch_block(block_hash)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
             self._stats["hot_cache_hits"] += 1
@@ -4720,9 +4728,7 @@ class PagedSSDCacheManager(CacheManager):
                         pass
 
             # Update access time
-            self._index.touch(block_hash)
-            with contextlib.suppress(OSError):
-                os.utime(file_path, None)
+            self._touch_block(block_hash)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
