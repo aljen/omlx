@@ -43,6 +43,7 @@ from pydantic import (
 )
 
 from .. import gguf
+from .. import thermal_guard
 from .._version import __version__ as _omlx_version
 from ..api.markitdown import MARKITDOWN_MODEL_ID, markitdown_model_visible
 from ..api.openai_models import _coerce_tool_call_arguments
@@ -863,6 +864,7 @@ class GlobalSettingsRequest(BaseModel):
     memory_guard_custom_ceiling_gb: float | None = (
         None  # only used when tier == "custom"
     )
+    gpu_temperature_limit_c: int | None = None  # 0 = off
 
     # Scheduler settings
     max_concurrent_requests: int | None = None
@@ -5358,6 +5360,7 @@ def _global_settings_response(global_settings):
             "prefill_memory_guard": global_settings.memory.prefill_memory_guard,
             "memory_guard_tier": global_settings.memory.memory_guard_tier,
             "memory_guard_custom_ceiling_gb": global_settings.memory.memory_guard_custom_ceiling_gb,
+            "gpu_temperature_limit_c": global_settings.memory.gpu_temperature_limit_c,
         },
         "scheduler": {
             "max_concurrent_requests": global_settings.scheduler.max_concurrent_requests,
@@ -5822,6 +5825,17 @@ async def update_global_settings(
             logger.warning(f"Error applying memory_guard_tier: {e}")
 
     # Apply prefill memory guard setting (Live)
+    if request.gpu_temperature_limit_c is not None:
+        limit = request.gpu_temperature_limit_c
+        if limit != 0 and not 60 <= limit <= 110:
+            raise HTTPException(
+                status_code=400,
+                detail="gpu_temperature_limit_c must be 0 (off) or 60-110",
+            )
+        global_settings.memory.gpu_temperature_limit_c = limit
+        thermal_guard.GUARD.configure(limit)
+        runtime_applied.append("gpu_temperature_limit_c")
+
     if request.memory_prefill_memory_guard is not None:
         global_settings.memory.prefill_memory_guard = (
             request.memory_prefill_memory_guard

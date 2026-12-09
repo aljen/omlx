@@ -722,6 +722,8 @@
   "settings.resource.guard_tier.breakdown_custom_kernel_limit": "* 自定义上限 {custom_gb} GB / 有效上限 {ceiling}（内核限制）",
   "settings.resource.guard_tier.custom_input_placeholder": "GB",
   "settings.resource.guard_tier.wired_limit_warning": "内核 iogpu.wired_limit_mb 仅为 {kernel}；oMLX 最多只能分配 {kernel}。请在终端中提高：",
+  "settings.resource.gpu_temperature_limit": "GPU temperature limit",
+  "settings.resource.gpu_temperature_limit_description": "Pause inference between steps while the GPU is at or above this temperature, until it is 5 degrees cooler. Long prompts run slower; the Mac runs cooler. 0 turns it off.",
   "settings.resource.hot_cache_limit": "热缓存限制（内存缓存）",
   "settings.resource.hot_cache_description": "用于频繁访问的 KV 缓存块的内存缓存。",
   "settings.resource.hot_cache_zero_note": "减少重复提示词的 SSD I/O 延迟。",

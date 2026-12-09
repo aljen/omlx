@@ -49,6 +49,7 @@ from .model_registry import get_registry
 from .output_collector import RequestOutputCollector, RequestStreamState
 from .request import Request, RequestOutput, SamplingParams
 from .scheduler import Scheduler, SchedulerConfig, _sync_and_clear_cache
+from .thermal_guard import GUARD as THERMAL_GUARD
 from .utils.fatal import (
     FATAL_TEARDOWN_TIMEOUT_S,
     exit_if_gpu_submissions_ignored,
@@ -576,6 +577,7 @@ class EngineCore:
         Runs on the MLX executor thread. Returns the SchedulerOutputs in order.
         """
         max_steps = self.config.decode_burst_max_steps
+        THERMAL_GUARD.check()
         started = time.monotonic()
         outputs = [self.scheduler.step()]
         if max_steps <= 1:

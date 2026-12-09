@@ -722,6 +722,8 @@
   "settings.resource.guard_tier.breakdown_custom_kernel_limit": "* Tetto personalizzato {custom_gb} GB / tetto effettivo {ceiling} (limite del kernel)",
   "settings.resource.guard_tier.custom_input_placeholder": "GB",
   "settings.resource.guard_tier.wired_limit_warning": "Il valore iogpu.wired_limit_mb del kernel è di soli {kernel}; oMLX può allocare al massimo {kernel}. Aumentalo nel Terminale:",
+  "settings.resource.gpu_temperature_limit": "GPU temperature limit",
+  "settings.resource.gpu_temperature_limit_description": "Pause inference between steps while the GPU is at or above this temperature, until it is 5 degrees cooler. Long prompts run slower; the Mac runs cooler. 0 turns it off.",
   "settings.resource.hot_cache_limit": "Limite cache hot (cache in memoria)",
   "settings.resource.hot_cache_description": "Cache in memoria per i blocchi della cache KV usati più spesso.",
   "settings.resource.hot_cache_zero_note": "Riduce la latenza di I/O su SSD per i prompt ripetuti.",

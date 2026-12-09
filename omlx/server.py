@@ -72,6 +72,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from omlx._version import __version__
 
+from .thermal_guard import GUARD
 from .api.anthropic_models import (
     MessagesRequest as AnthropicMessagesRequest,
 )
@@ -2711,6 +2712,7 @@ def init_server(
 
     if global_settings is not None:
         global_settings.ensure_inference_auth_setting()
+        GUARD.configure(global_settings.memory.gpu_temperature_limit_c)
 
     # Store API key
     _server_state.api_key = api_key

@@ -722,6 +722,8 @@
   "settings.resource.guard_tier.breakdown_custom_kernel_limit": "* Пользовательский лимит {custom_gb} ГБ / эффективный лимит {ceiling} (лимит ядра)",
   "settings.resource.guard_tier.custom_input_placeholder": "GB",
   "settings.resource.guard_tier.wired_limit_warning": "Параметр ядра iogpu.wired_limit_mb равен всего {kernel}; oMLX сможет выделить не больше {kernel}. Увеличьте лимит в Terminal:",
+  "settings.resource.gpu_temperature_limit": "GPU temperature limit",
+  "settings.resource.gpu_temperature_limit_description": "Pause inference between steps while the GPU is at or above this temperature, until it is 5 degrees cooler. Long prompts run slower; the Mac runs cooler. 0 turns it off.",
   "settings.resource.hot_cache_limit": "Лимит горячего кэша (кэш в памяти)",
   "settings.resource.hot_cache_description": "Кэш в памяти для часто используемых блоков KV-кэша.",
   "settings.resource.hot_cache_zero_note": "Снижает задержку SSD I/O для повторяющихся запросов.",
