@@ -626,7 +626,7 @@ class MemorySettings:
     prefill_safe_zone_ratio: float = 0.80
     prefill_min_chunk_tokens: int = 32
     # Hold inference while the GPU is at or above this many C (0 = off).
-    gpu_temperature_limit_c: int = 88
+    gpu_temperature_limit_c: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -657,7 +657,7 @@ class MemorySettings:
             hard_threshold=float(data.get("hard_threshold", 0.95)),
             prefill_safe_zone_ratio=float(data.get("prefill_safe_zone_ratio", 0.80)),
             prefill_min_chunk_tokens=int(data.get("prefill_min_chunk_tokens", 32)),
-            gpu_temperature_limit_c=int(data.get("gpu_temperature_limit_c", 88)),
+            gpu_temperature_limit_c=int(data.get("gpu_temperature_limit_c", 0)),
         )
 
 
