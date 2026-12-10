@@ -54,7 +54,7 @@ def test_gdn_cache_policy_i18n_keys_exist_in_every_locale():
 
 def test_dashboard_posts_canonical_gdn_fields_only():
     script = (ROOT / "omlx_web/static/js/dashboard.js").read_text()
-    payload_start = script.index("async saveGlobalSettings()")
+    payload_start = script.index("globalSettingsPayload(gs) {")
     payload_end = script.index("async saveModelSettings()", payload_start)
     payload = script[payload_start:payload_end]
 

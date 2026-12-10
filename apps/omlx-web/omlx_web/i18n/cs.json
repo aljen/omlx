@@ -2260,6 +2260,7 @@
   "js.error.api_key_min_length": "API klíč musí mít alespoň 4 znaky",
   "js.error.api_key_no_whitespace": "API klíč nesmí obsahovat mezery",
   "js.error.api_key_required_network": "Nastavte API klíč pro použití s jinou adresou než loopback",
+  "js.error.settings_not_loaded": "Settings could not be loaded from the server. Reload the page before saving, so older values do not overwrite the current ones.",
   "js.error.save_settings_failed": "Uložení nastavení se nezdařilo",
   "js.error.mtplx_import_failed": "Import MTPLX side-caru se nezdařil",
   "js.error.update_model_setting_failed": "Aktualizace nastavení modelu se nezdařila",

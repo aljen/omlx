@@ -2260,6 +2260,7 @@
   "js.error.api_key_min_length": "La clé API doit contenir au moins 4 caractères",
   "js.error.api_key_no_whitespace": "La clé API ne doit pas contenir d'espaces",
   "js.error.api_key_required_network": "Configurez une clé API avant d’exposer le serveur sur une adresse non locale",
+  "js.error.settings_not_loaded": "Settings could not be loaded from the server. Reload the page before saving, so older values do not overwrite the current ones.",
   "js.error.save_settings_failed": "Impossible d'enregistrer les paramètres",
   "js.error.mtplx_import_failed": "Echec de l'import du side-car MTPLX",
   "js.error.update_model_setting_failed": "Impossible de mettre à jour le paramètre du modèle",
