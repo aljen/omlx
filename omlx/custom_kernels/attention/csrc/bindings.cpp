@@ -141,6 +141,7 @@ NB_MODULE(_ext, m) {
       "q"_a,
       "k"_a,
       "v"_a,
+      "rows"_a = nb::none(),
       "stream"_a = nb::none());
   m.def(
       "sdpa_decode",
@@ -152,5 +153,6 @@ NB_MODULE(_ext, m) {
       "causal"_a,
       "mask"_a = nb::none(),
       "sinks"_a = nb::none(),
+      "rows"_a = nb::none(),
       "stream"_a = nb::none());
 }

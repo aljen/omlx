@@ -12,6 +12,7 @@ constant bool bool_mask [[function_constant(23)]];
 constant bool float_mask [[function_constant(24)]];
 constant bool has_sinks [[function_constant(25)]];
 constant int blocks [[function_constant(26)]];
+constant bool indexed [[function_constant(27)]];
 
 // Load N contiguous elements of type T with as few (and as wide) loads as
 // possible. The address must be aligned to N * sizeof(T) bytes (capped at 16
@@ -64,6 +65,7 @@ template <typename T, int D, int V = D>
     const device T* sinks [[buffer(16), function_constant(has_sinks)]],
     const constant int& num_q_heads
     [[buffer(17), function_constant(has_sinks)]],
+    const device int* kv_rows [[buffer(18), function_constant(indexed)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 tpg [[threadgroups_per_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
@@ -95,10 +97,11 @@ template <typename T, int D, int V = D>
   const int q_offset =
       query_transposed ? tpg.x * q_seq_idx + q_batch_head_idx : o_offset;
   queries += q_offset * D + simd_lid * qk_per_thread;
-  keys += kv_head_idx * k_head_stride + simd_gid * TK * k_seq_stride +
-      simd_lid * qk_per_thread;
-  values += kv_head_idx * v_head_stride + simd_gid * TK * v_seq_stride +
-      simd_lid * v_per_thread;
+  // With kv_rows, logical key i lives at stored row kv_rows[i].
+  const device T* k_rows = keys + kv_head_idx * k_head_stride + simd_lid * qk_per_thread;
+  const device T* v_rows = values + kv_head_idx * v_head_stride + simd_lid * v_per_thread;
+  keys = k_rows + simd_gid * TK * k_seq_stride;
+  values = v_rows + simd_gid * TK * v_seq_stride;
   if (bool_mask) {
     bmask += q_batch_head_idx * mask_head_stride +
         simd_gid * TK * mask_kv_seq_stride + q_seq_idx * mask_q_seq_stride;
@@ -138,7 +141,10 @@ template <typename T, int D, int V = D>
     bool use_key[TK];
 #pragma unroll
     for (int t = 0; t < TK; t++) {
-      load_vec<T, qk_per_thread>(ks[t], keys + t * int(k_seq_stride));
+      load_vec<T, qk_per_thread>(
+          ks[t],
+          indexed ? k_rows + size_t(kv_rows[i + t]) * k_seq_stride
+                  : keys + t * int(k_seq_stride));
     }
 #pragma unroll
     for (int t = 0; t < TK; t++) {
@@ -173,7 +179,10 @@ template <typename T, int D, int V = D>
     thread T vs[TK][v_per_thread];
 #pragma unroll
     for (int t = 0; t < TK; t++) {
-      load_vec<T, v_per_thread>(vs[t], values + t * int(v_seq_stride));
+      load_vec<T, v_per_thread>(
+          vs[t],
+          indexed ? v_rows + size_t(kv_rows[i + t]) * v_seq_stride
+                  : values + t * int(v_seq_stride));
     }
 
     // Rescale the accumulators only when the running max actually increased
@@ -222,7 +231,8 @@ template <typename T, int D, int V = D>
     if (use_key) {
       // Read the key
       thread T k[qk_per_thread];
-      load_vec<T, qk_per_thread>(k, keys);
+      load_vec<T, qk_per_thread>(
+          k, indexed ? k_rows + size_t(kv_rows[i]) * k_seq_stride : keys);
 
       // Compute the i-th score
       U score = 0;
@@ -244,7 +254,8 @@ template <typename T, int D, int V = D>
 
       // Update the output accumulator
       thread T vt[v_per_thread];
-      load_vec<T, v_per_thread>(vt, values);
+      load_vec<T, v_per_thread>(
+          vt, indexed ? v_rows + size_t(kv_rows[i]) * v_seq_stride : values);
       for (int j = 0; j < v_per_thread; j++) {
         o[j] = o[j] * factor + exp_score * static_cast<U>(vt[j]);
       }
@@ -314,6 +325,7 @@ template <typename T, int D, int V = D>
     const constant int& mask_head_stride
     [[buffer(17), function_constant(has_mask)]],
     const device T* sinks [[buffer(18), function_constant(has_sinks)]],
+    const device int* kv_rows [[buffer(19), function_constant(indexed)]],
     uint3 tptg [[threads_per_threadgroup]],
     uint3 tidtg [[thread_position_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -354,10 +366,10 @@ template <typename T, int D, int V = D>
   const int k_end = min(N, k_start + chunk);
 
   const int kv_batch_head_idx = batch_idx * num_kv_heads + kv_head_idx;
-  keys += kv_batch_head_idx * k_head_stride + k_start * k_seq_stride +
-      simd_lid * qk_per_thread;
-  values += kv_batch_head_idx * v_head_stride + k_start * v_seq_stride +
-      simd_lid * v_per_thread;
+  const device T* k_rows = keys + kv_batch_head_idx * k_head_stride + simd_lid * qk_per_thread;
+  const device T* v_rows = values + kv_batch_head_idx * v_head_stride + simd_lid * v_per_thread;
+  keys = k_rows + k_start * k_seq_stride;
+  values = v_rows + k_start * v_seq_stride;
   out += o_offset * blocks * V + block_idx * V + simd_lid * v_per_thread;
   if (bool_mask) {
     bmask += q_batch_head_idx * mask_head_stride +
@@ -395,7 +407,10 @@ template <typename T, int D, int V = D>
     bool use_key[TK];
 #pragma unroll
     for (int t = 0; t < TK; t++) {
-      load_vec<T, qk_per_thread>(ks[t], keys + t * int(k_seq_stride));
+      load_vec<T, qk_per_thread>(
+          ks[t],
+          indexed ? k_rows + size_t(kv_rows[i + t]) * k_seq_stride
+                  : keys + t * int(k_seq_stride));
     }
 #pragma unroll
     for (int t = 0; t < TK; t++) {
@@ -430,7 +445,10 @@ template <typename T, int D, int V = D>
     thread T vs[TK][v_per_thread];
 #pragma unroll
     for (int t = 0; t < TK; t++) {
-      load_vec<T, v_per_thread>(vs[t], values + t * int(v_seq_stride));
+      load_vec<T, v_per_thread>(
+          vs[t],
+          indexed ? v_rows + size_t(kv_rows[i + t]) * v_seq_stride
+                  : values + t * int(v_seq_stride));
     }
 
     // Rescale the accumulators only when the running max actually increased
@@ -478,7 +496,8 @@ template <typename T, int D, int V = D>
     if (use_key) {
       // Compute the i-th score
       thread T k[qk_per_thread];
-      load_vec<T, qk_per_thread>(k, keys);
+      load_vec<T, qk_per_thread>(
+          k, indexed ? k_rows + size_t(kv_rows[i]) * k_seq_stride : keys);
       U score = 0;
       for (int j = 0; j < qk_per_thread; j++) {
         score += q[j] * static_cast<U>(k[j]);
@@ -499,7 +518,8 @@ template <typename T, int D, int V = D>
 
       // Update the output accumulator
       thread T vt[v_per_thread];
-      load_vec<T, v_per_thread>(vt, values);
+      load_vec<T, v_per_thread>(
+          vt, indexed ? v_rows + size_t(kv_rows[i]) * v_seq_stride : values);
       for (int j = 0; j < v_per_thread; j++) {
         o[j] = o[j] * factor + exp_score * static_cast<U>(vt[j]);
       }

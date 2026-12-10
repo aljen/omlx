@@ -301,9 +301,9 @@ def sdpa_decode(
     if (
         not force_fallback
         and _ext is not None
-        and _ext.sdpa_decode_supported(q, k, v, stream)
+        and _ext.sdpa_decode_supported(q, k, v, None, stream)
     ):
-        return _ext.sdpa_decode(q, k, v, scale, causal, mask, sinks, stream)
+        return _ext.sdpa_decode(q, k, v, scale, causal, mask, sinks, None, stream)
     return mx.fast.scaled_dot_product_attention(
         q,
         k,
