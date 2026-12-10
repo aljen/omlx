@@ -2268,6 +2268,7 @@
   "js.error.api_key_min_length": "API-Schlüssel muss mindestens 4 Zeichen lang sein",
   "js.error.api_key_no_whitespace": "API-Schlüssel darf keine Leerzeichen enthalten",
   "js.error.api_key_required_network": "Legen Sie einen API-Schlüssel fest, bevor Sie den Server an eine Nicht-Loopback-Adresse binden",
+  "js.error.settings_not_loaded": "Settings could not be loaded from the server. Reload the page before saving, so older values do not overwrite the current ones.",
   "js.error.save_settings_failed": "Einstellungen konnten nicht gespeichert werden",
   "js.error.mtplx_import_failed": "Import der MTPLX-Begleitdatei fehlgeschlagen",
   "js.error.update_model_setting_failed": "Modelleinstellungen konnten nicht aktualisiert werden",

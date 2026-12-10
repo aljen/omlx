@@ -2268,6 +2268,7 @@
   "js.error.api_key_min_length": "A chave de API deve ter pelo menos 4 caracteres",
   "js.error.api_key_no_whitespace": "A chave de API não deve conter espaços",
   "js.error.api_key_required_network": "Defina uma chave de API antes de vincular o servidor a um endereço que não seja loopback",
+  "js.error.settings_not_loaded": "Settings could not be loaded from the server. Reload the page before saving, so older values do not overwrite the current ones.",
   "js.error.save_settings_failed": "Falha ao salvar configurações",
   "js.error.mtplx_import_failed": "Falha ao importar o side-car MTPLX",
   "js.error.update_model_setting_failed": "Falha ao atualizar a configuração do modelo",

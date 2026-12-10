@@ -2268,6 +2268,7 @@
   "js.error.api_key_min_length": "API 키는 4자 이상이어야 합니다",
   "js.error.api_key_no_whitespace": "API 키에 공백을 포함할 수 없습니다",
   "js.error.api_key_required_network": "서버를 비루프백 주소에 바인딩하기 전에 API 키를 설정하세요",
+  "js.error.settings_not_loaded": "Settings could not be loaded from the server. Reload the page before saving, so older values do not overwrite the current ones.",
   "js.error.save_settings_failed": "설정 저장에 실패했습니다",
   "js.error.mtplx_import_failed": "MTPLX 사이드카 가져오기 실패",
   "js.error.update_model_setting_failed": "모델 설정 업데이트에 실패했습니다",

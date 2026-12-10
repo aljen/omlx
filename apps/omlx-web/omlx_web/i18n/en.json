@@ -2268,6 +2268,7 @@
   "js.error.api_key_min_length": "API key must be at least 4 characters",
   "js.error.api_key_no_whitespace": "API key must not contain whitespace",
   "js.error.api_key_required_network": "Set an API key before binding the server to a non-loopback address",
+  "js.error.settings_not_loaded": "Settings could not be loaded from the server. Reload the page before saving, so older values do not overwrite the current ones.",
   "js.error.save_settings_failed": "Failed to save settings",
   "js.error.mtplx_import_failed": "MTPLX side-car import failed",
   "js.error.update_model_setting_failed": "Failed to update model setting",

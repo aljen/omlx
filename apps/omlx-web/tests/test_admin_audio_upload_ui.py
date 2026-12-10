@@ -26,7 +26,7 @@ def test_settings_template_exposes_audio_upload_limit_under_advanced_uploads():
 
 def test_dashboard_defaults_and_posts_audio_upload_limit():
     script = DASHBOARD_JS.read_text()
-    payload_start = script.index("async saveGlobalSettings()")
+    payload_start = script.index("globalSettingsPayload(gs) {")
     payload_end = script.index("async saveModelSettings()", payload_start)
     payload = script[payload_start:payload_end]
 

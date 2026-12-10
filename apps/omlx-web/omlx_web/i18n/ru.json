@@ -2268,6 +2268,7 @@
   "js.error.api_key_min_length": "API-ключ должен содержать не менее 4 символов",
   "js.error.api_key_no_whitespace": "API-ключ не должен содержать пробелов",
   "js.error.api_key_required_network": "Задайте API-ключ перед привязкой сервера к адресу, отличному от loopback",
+  "js.error.settings_not_loaded": "Settings could not be loaded from the server. Reload the page before saving, so older values do not overwrite the current ones.",
   "js.error.save_settings_failed": "Не удалось сохранить настройки",
   "js.error.mtplx_import_failed": "Не удалось импортировать side-car MTPLX",
   "js.error.update_model_setting_failed": "Не удалось обновить настройку модели",

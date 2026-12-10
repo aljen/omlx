@@ -2268,6 +2268,7 @@
   "js.error.api_key_min_length": "API 密钥至少需要 4 个字符",
   "js.error.api_key_no_whitespace": "API 密钥不能包含空白字符",
   "js.error.api_key_required_network": "将服务器绑定到非环回地址之前，请先设置 API 密钥",
+  "js.error.settings_not_loaded": "Settings could not be loaded from the server. Reload the page before saving, so older values do not overwrite the current ones.",
   "js.error.save_settings_failed": "保存设置失败",
   "js.error.mtplx_import_failed": "MTPLX sidecar 导入失败",
   "js.error.update_model_setting_failed": "更新模型设置失败",

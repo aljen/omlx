@@ -25,6 +25,7 @@ function fixture(defaults, defaultsOK = true) {
     });
     const state = create();
     state.globalSettings.model.model_dirs = ['/tmp/models'];
+    state.loadedSettingsPayload = state.globalSettingsPayload(state.globalSettings);
     state.loadStats = async () => {};
     state.loadModels = async () => {};
     return {state, requests, win};
@@ -230,4 +231,22 @@ test('the ETA joins the progress line only while it is known', () => {
     };
     assert.ok(state.formatProgress({...task, eta_seconds: 42}).endsWith('MB/s \u00b7 42s left'));
     assert.ok(state.formatProgress({...task, eta_seconds: null}).endsWith('MB/s'));
+});
+
+test('a save sends only the fields changed since the page loaded', async () => {
+    const {state, requests} = fixture();
+    // Another client changed the port after this page loaded; this page changes the log level.
+    state.globalSettings.server.log_level = 'debug';
+    await state.saveGlobalSettings();
+    assert.equal(requests.length, 1);
+    assert.deepEqual(Object.keys(requests[0]).sort(), ['allow_unauthenticated_inference', 'log_level', 'skip_api_key_verification']);
+    assert.equal(requests[0].log_level, 'debug');
+});
+
+test('a page whose settings never loaded refuses to save', async () => {
+    const {state, requests} = fixture();
+    state.loadedSettingsPayload = null;
+    await state.saveGlobalSettings();
+    assert.equal(requests.length, 0);
+    assert.equal(state.saveError, 'js.error.settings_not_loaded');
 });

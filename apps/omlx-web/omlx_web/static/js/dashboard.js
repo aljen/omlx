@@ -182,6 +182,8 @@
             themeDropdown: false,
 
             // Global settings
+            // The settings payload as last loaded or saved; saves send only what differs.
+            loadedSettingsPayload: null,
             globalSettings: {
                 base_path: '',
                 server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
@@ -1377,6 +1379,7 @@
                             system: { ...this.globalSettings.system, ...data.system },
                         };
                         this.globalSettings.ui = { language: 'en', dashboard_layout: null, ...(data.ui || {}) };
+                        this.loadedSettingsPayload = this.globalSettingsPayload(this.globalSettings);
                         this.showApiKey = false;
                         this.revealedStoredApiKey = '';
                         const layoutLib = this._dashLayoutLib();
@@ -1465,6 +1468,72 @@
                 });
             },
 
+            globalSettingsPayload(gs) {
+                return {
+                    ...(this.globalDefaultsPending ? { ui_language: gs.ui.language } : {}),
+                    host: gs.server.host,
+                    port: gs.server.port,
+                    log_level: gs.server.log_level,
+                    sse_keepalive_mode: gs.server.sse_keepalive_mode,
+                    burst_decode_mode: gs.server.burst_decode_mode,
+                    preserve_mid_system_cache: gs.server.preserve_mid_system_cache,
+                    gpu_keep_warm_idle_window: gs.server.gpu_keep_warm_idle_window,
+                    distributed_inference_enabled: gs.server.distributed_inference_enabled,
+                    max_audio_upload_size: gs.server.max_audio_upload_size,
+                    tls_enabled: gs.tls.enabled,
+                    tls_port: gs.tls.port,
+                    tls_cert_file: gs.tls.cert_file,
+                    tls_key_file: gs.tls.key_file,
+                    model_dirs: gs.model.model_dirs.filter(d => d.trim()),
+                    model_fallback: gs.model.model_fallback,
+                    hide_helper_models: gs.model.hide_helper_models,
+                    single_model_mode: gs.model.single_model_mode,
+                    memory_prefill_memory_guard: gs.memory.prefill_memory_guard,
+                    memory_guard_tier: gs.memory.memory_guard_tier,
+                    memory_guard_custom_ceiling_gb: gs.memory.memory_guard_custom_ceiling_gb,
+                    gpu_temperature_limit_c: gs.memory.gpu_temperature_limit_c,
+                    max_concurrent_requests: gs.scheduler.max_concurrent_requests,
+                    embedding_batch_size: gs.scheduler.embedding_batch_size,
+                    chunked_prefill: gs.scheduler.chunked_prefill,
+                    prefill_priority: gs.scheduler.prefill_priority,
+                    concurrent_priority: gs.scheduler.concurrent_priority,
+                    cache_enabled: gs.cache.enabled,
+                    ssd_cache_dir: gs.cache.ssd_cache_dir,
+                    ssd_cache_max_size: gs.cache.ssd_cache_max_size,
+                    hot_cache_max_size: this.normalizeHotCacheMaxSize(
+                        gs.cache.hot_cache_max_size
+                    ),
+                    initial_cache_blocks: gs.cache.initial_cache_blocks,
+                    hot_cache_only: gs.cache.hot_cache_only,
+                    hot_cache_write_through: gs.cache.hot_cache_write_through,
+                    ane_compile_cache: gs.cache.ane_compile_cache,
+                    gdn_snapshot_storage: gs.cache.gdn_snapshot_storage,
+                    gdn_ssd_pending_max_size: gs.cache.gdn_ssd_pending_max_size,
+                    gdn_sidecar_precision: gs.cache.gdn_sidecar_precision,
+                    sampling_max_context_window: gs.sampling.max_context_window,
+                    sampling_max_context_window_policy: gs.sampling.max_context_window_policy || null,
+                    sampling_max_tokens: gs.sampling.max_tokens,
+                    sampling_temperature: gs.sampling.temperature,
+                    sampling_top_p: gs.sampling.top_p,
+                    sampling_top_k: gs.sampling.top_k,
+                    sampling_repetition_penalty: gs.sampling.repetition_penalty,
+                    mcp_config: gs.mcp.config_path,
+                    mcp_expose_tools: gs.mcp.expose_tools,
+                    usage_history: gs.usage.usage_history,
+                    share_benchmark_results: gs.usage.share_benchmark_results,
+                    save_logs_to_disk: gs.logging.save_to_disk,
+                    hf_cache_enabled: gs.huggingface.hf_cache_enabled,
+                    network_http_proxy: gs.network.http_proxy,
+                    network_https_proxy: gs.network.https_proxy,
+                    network_no_proxy: gs.network.no_proxy,
+                    network_ca_bundle: gs.network.ca_bundle,
+                    ...(gs.auth.api_key ? { api_key: gs.auth.api_key } : {}),
+                    skip_api_key_verification: gs.auth.skip_api_key_verification,
+                    allow_unauthenticated_inference: gs.auth.allow_unauthenticated_inference,
+                    idle_timeout_seconds: gs.idle_timeout?.idle_timeout_seconds ?? null,
+                };
+            },
+
             async saveGlobalSettings() {
                 if (this.saving || this.resettingGlobalSettings) return;
                 this.saving = true;
@@ -1516,79 +1585,34 @@
                     }
                 }
 
+                if (!this.loadedSettingsPayload) {
+                    this.saveError = window.t('js.error.settings_not_loaded');
+                    this.saving = false;
+                    return;
+                }
+                // Only the fields changed since the page loaded, so an older page does not
+                // write its stale values over the server's current ones. A reset writes the
+                // whole default set; the server checks a network bind against both auth flags.
+                const current = this.globalSettingsPayload(s);
+                const body = this.globalDefaultsPending ? current : Object.fromEntries(
+                    Object.entries(current).filter(
+                        ([key, value]) => ['skip_api_key_verification', 'allow_unauthenticated_inference'].includes(key)
+                            || JSON.stringify(value) !== JSON.stringify(this.loadedSettingsPayload[key])
+                    )
+                );
+
                 try {
                     const response = await fetch('/admin/api/global-settings', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            ...(this.globalDefaultsPending ? { ui_language: s.ui.language } : {}),
-                            host: this.globalSettings.server.host,
-                            port: this.globalSettings.server.port,
-                            log_level: this.globalSettings.server.log_level,
-                            sse_keepalive_mode: this.globalSettings.server.sse_keepalive_mode,
-                            burst_decode_mode: this.globalSettings.server.burst_decode_mode,
-                            preserve_mid_system_cache: this.globalSettings.server.preserve_mid_system_cache,
-                            gpu_keep_warm_idle_window: this.globalSettings.server.gpu_keep_warm_idle_window,
-                            distributed_inference_enabled: this.globalSettings.server.distributed_inference_enabled,
-                            max_audio_upload_size: this.globalSettings.server.max_audio_upload_size,
-                            tls_enabled: this.globalSettings.tls.enabled,
-                            tls_port: this.globalSettings.tls.port,
-                            tls_cert_file: this.globalSettings.tls.cert_file,
-                            tls_key_file: this.globalSettings.tls.key_file,
-                            model_dirs: this.globalSettings.model.model_dirs.filter(d => d.trim()),
-                            model_fallback: this.globalSettings.model.model_fallback,
-                            hide_helper_models: this.globalSettings.model.hide_helper_models,
-                            single_model_mode: this.globalSettings.model.single_model_mode,
-                            memory_prefill_memory_guard: this.globalSettings.memory.prefill_memory_guard,
-                            memory_guard_tier: this.globalSettings.memory.memory_guard_tier,
-                            memory_guard_custom_ceiling_gb: this.globalSettings.memory.memory_guard_custom_ceiling_gb,
-                            gpu_temperature_limit_c: this.globalSettings.memory.gpu_temperature_limit_c,
-                            max_concurrent_requests: this.globalSettings.scheduler.max_concurrent_requests,
-                            embedding_batch_size: this.globalSettings.scheduler.embedding_batch_size,
-                            chunked_prefill: this.globalSettings.scheduler.chunked_prefill,
-                            prefill_priority: this.globalSettings.scheduler.prefill_priority,
-                            concurrent_priority: this.globalSettings.scheduler.concurrent_priority,
-                            cache_enabled: this.globalSettings.cache.enabled,
-                            ssd_cache_dir: this.globalSettings.cache.ssd_cache_dir,
-                            ssd_cache_max_size: this.globalSettings.cache.ssd_cache_max_size,
-                            hot_cache_max_size: this.normalizeHotCacheMaxSize(
-                                this.globalSettings.cache.hot_cache_max_size
-                            ),
-                            initial_cache_blocks: this.globalSettings.cache.initial_cache_blocks,
-                            hot_cache_only: this.globalSettings.cache.hot_cache_only,
-                            hot_cache_write_through: this.globalSettings.cache.hot_cache_write_through,
-                            ane_compile_cache: this.globalSettings.cache.ane_compile_cache,
-                            gdn_snapshot_storage: this.globalSettings.cache.gdn_snapshot_storage,
-                            gdn_ssd_pending_max_size: this.globalSettings.cache.gdn_ssd_pending_max_size,
-                            gdn_sidecar_precision: this.globalSettings.cache.gdn_sidecar_precision,
-                            sampling_max_context_window: this.globalSettings.sampling.max_context_window,
-                            sampling_max_context_window_policy: this.globalSettings.sampling.max_context_window_policy || null,
-                            sampling_max_tokens: this.globalSettings.sampling.max_tokens,
-                            sampling_temperature: this.globalSettings.sampling.temperature,
-                            sampling_top_p: this.globalSettings.sampling.top_p,
-                            sampling_top_k: this.globalSettings.sampling.top_k,
-                            sampling_repetition_penalty: this.globalSettings.sampling.repetition_penalty,
-                            mcp_config: this.globalSettings.mcp.config_path,
-                            mcp_expose_tools: this.globalSettings.mcp.expose_tools,
-                            usage_history: this.globalSettings.usage.usage_history,
-                            share_benchmark_results: this.globalSettings.usage.share_benchmark_results,
-                            save_logs_to_disk: this.globalSettings.logging.save_to_disk,
-                            hf_cache_enabled: this.globalSettings.huggingface.hf_cache_enabled,
-                            network_http_proxy: this.globalSettings.network.http_proxy,
-                            network_https_proxy: this.globalSettings.network.https_proxy,
-                            network_no_proxy: this.globalSettings.network.no_proxy,
-                            network_ca_bundle: this.globalSettings.network.ca_bundle,
-                            ...(this.globalSettings.auth.api_key ? { api_key: this.globalSettings.auth.api_key } : {}),
-                            skip_api_key_verification: this.globalSettings.auth.skip_api_key_verification,
-                            allow_unauthenticated_inference: this.globalSettings.auth.allow_unauthenticated_inference,
-                            idle_timeout_seconds: this.globalSettings.idle_timeout?.idle_timeout_seconds ?? null,
-                        }),
+                        body: JSON.stringify(body),
                     });
 
                     if (response.ok) {
                         const data = await response.json();
                         this.saveSuccess = true;
                         this.saveMessage = data.message || window.t('js.success.settings_saved');
+                        this.loadedSettingsPayload = { ...this.loadedSettingsPayload, ...body };
                         // Refresh stats and model list (cache changes unload models)
                         await this.loadStats();
                         await this.loadModels();
