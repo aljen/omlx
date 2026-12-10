@@ -55,3 +55,22 @@ def test_wrapper_falls_back_for_long_query():
     ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.125)
     mx.eval(out, ref)
     assert mx.allclose(out, ref, atol=1e-5, rtol=1e-5).item()
+
+
+@pytest.mark.skipif(
+    not fast.NATIVE_AVAILABLE, reason="native extension not built"
+)
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("used,selected", [(3000, 37), (1500, 700), (20000, 2051)])
+def test_rows_match_gathered_rows_bit_for_bit(dtype, used, selected):
+    mx.random.seed(5)
+    q = mx.random.normal((1, 16, 1, 256)).astype(dtype)
+    k = mx.random.normal((1, 2, used + 512, 256)).astype(dtype)[:, :, :used]
+    v = mx.random.normal((1, 2, used + 512, 256)).astype(dtype)[:, :, :used]
+    rows = mx.sort(mx.random.permutation(used)[:selected]).astype(mx.int32)
+    assert fast._ext.sdpa_decode_supported(q, k, v, rows)
+    out = fast._ext.sdpa_decode(q, k, v, 256**-0.5, False, rows=rows)
+    ref = fast._ext.sdpa_decode(
+        q, mx.take(k, rows, axis=2), mx.take(v, rows, axis=2), 256**-0.5, False
+    )
+    assert mx.array_equal(out, ref).item()

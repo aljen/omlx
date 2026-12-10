@@ -94,7 +94,8 @@ void sdpa_decode_1pass(
     float scale,
     bool do_causal,
     const std::optional<array>& mask,
-    const std::optional<array>& sinks) {
+    const std::optional<array>& sinks,
+    const std::optional<array>& rows) {
   std::string kname;
   kname.reserve(64);
   concatenate(
@@ -107,7 +108,7 @@ void sdpa_decode_1pass(
       v.shape(-1));
 
   int gqa_factor = q.shape(1) / k.shape(1);
-  int N = k.shape(2);
+  int N = rows ? (*rows).size() : k.shape(2);
   size_t k_head_stride = k.shape(1) == 1 ? k.strides(0) : k.strides(1);
   size_t k_seq_stride = k.strides()[2];
   size_t v_head_stride = v.shape(1) == 1 ? v.strides(0) : v.strides(1);
@@ -121,6 +122,7 @@ void sdpa_decode_1pass(
   bool float_mask = has_mask && !bool_mask;
   bool query_transposed = !q.flags().row_contiguous;
   bool has_sinks = sinks.has_value();
+  bool indexed = rows.has_value();
   metal::MTLFCList func_consts = {
       {&has_mask, MTL::DataType::DataTypeBool, 20},
       {&query_transposed, MTL::DataType::DataTypeBool, 21},
@@ -128,12 +130,14 @@ void sdpa_decode_1pass(
       {&bool_mask, MTL::DataType::DataTypeBool, 23},
       {&float_mask, MTL::DataType::DataTypeBool, 24},
       {&has_sinks, MTL::DataType::DataTypeBool, 25},
+      {&indexed, MTL::DataType::DataTypeBool, 27},
   };
   std::string hash_name = kname;
   hash_name += has_mask ? (bool_mask ? "_boolmask" : "_floatmask") : "_nomask";
   hash_name += query_transposed ? "_qt" : "_qnt";
   hash_name += do_causal ? "_c" : "_nc";
   hash_name += has_sinks ? "_sinks" : "_nosinks";
+  hash_name += indexed ? "_rows" : "";
 
   auto& compute_encoder = metal::get_command_encoder(s);
   auto kernel = d.get_kernel(kname, lib, hash_name, func_consts);
@@ -165,6 +169,9 @@ void sdpa_decode_1pass(
     compute_encoder.set_input_array(*sinks, 16);
     compute_encoder.set_bytes(q.shape(1), 17);
   }
+  if (indexed) {
+    compute_encoder.set_input_array(*rows, 18);
+  }
 
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
@@ -180,7 +187,8 @@ void sdpa_decode_2pass(
     float scale,
     bool do_causal,
     const std::optional<array>& mask,
-    const std::optional<array>& sinks) {
+    const std::optional<array>& sinks,
+    const std::optional<array>& rows) {
   std::string kname;
   kname.reserve(64);
   concatenate(
@@ -196,7 +204,7 @@ void sdpa_decode_2pass(
   int n_simds = gqa_factor * q.shape(2);
 
   char devc = d.get_architecture().back();
-  int N = k.shape(2);
+  int N = rows ? (*rows).size() : k.shape(2);
   int blocks;
   if (devc == 's') {
     blocks = 64;
@@ -256,6 +264,7 @@ void sdpa_decode_2pass(
   bool float_mask = has_mask && !bool_mask;
   bool query_transposed = !q.flags().row_contiguous;
   bool has_sinks = sinks.has_value();
+  bool indexed = rows.has_value();
   metal::MTLFCList func_consts = {
       {&has_mask, MTL::DataType::DataTypeBool, 20},
       {&query_transposed, MTL::DataType::DataTypeBool, 21},
@@ -264,6 +273,7 @@ void sdpa_decode_2pass(
       {&float_mask, MTL::DataType::DataTypeBool, 24},
       {&has_sinks, MTL::DataType::DataTypeBool, 25},
       {&blocks, MTL::DataType::DataTypeInt, 26},
+      {&indexed, MTL::DataType::DataTypeBool, 27},
   };
   std::string hash_name = kname;
   hash_name += has_mask ? (bool_mask ? "_boolmask" : "_floatmask") : "_nomask";
@@ -271,6 +281,7 @@ void sdpa_decode_2pass(
   hash_name += do_causal ? "_c" : "_nc";
   hash_name += has_sinks ? "_sinks_" : "_nosinks_";
   hash_name += std::to_string(blocks);
+  hash_name += indexed ? "_rows" : "";
 
   auto kernel = d.get_kernel(kname, lib, hash_name, func_consts);
   compute_encoder.set_compute_pipeline_state(kernel);
@@ -300,6 +311,9 @@ void sdpa_decode_2pass(
   }
   if (has_sinks) {
     compute_encoder.set_input_array(*sinks, 18);
+  }
+  if (indexed) {
+    compute_encoder.set_input_array(*rows, 19);
   }
 
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
@@ -351,12 +365,17 @@ class SdpaDecodePrimitive : public Primitive {
 
     std::optional<array> sinks = std::nullopt;
     std::optional<array> mask = std::nullopt;
+    std::optional<array> rows = std::nullopt;
+    size_t n_inputs = inputs.size();
+    if (has_rows_) {
+      rows = inputs[--n_inputs];
+    }
     if (has_sinks_) {
       sinks = inputs[3];
-      if (inputs.size() > 4) {
+      if (n_inputs > 4) {
         mask = inputs[4];
       }
-    } else if (inputs.size() > 3) {
+    } else if (n_inputs > 3) {
       mask = inputs[3];
     }
 
@@ -376,21 +395,22 @@ class SdpaDecodePrimitive : public Primitive {
     bool do_causal = do_causal_ && q.shape(2) > 1;
     char devc = d.get_architecture().back();
     bool gqa = k.shape(1) < q.shape(1);
+    int N = rows ? (*rows).size() : k.shape(2);
     bool use_2pass;
     if (devc == 'd') {
-      use_2pass = gqa ? (k.shape(2) >= 1024) : (k.shape(2) >= 32768);
+      use_2pass = gqa ? (N >= 1024) : (N >= 32768);
     } else {
-      use_2pass =
-          (devc == 's' && k.shape(2) >= 1024) || (gqa && k.shape(2) >= 4096);
+      use_2pass = (devc == 's' && N >= 1024) || (gqa && N >= 4096);
     }
 
     auto lib = d.get_library(
         "omlx_attention_kernels", binary_dir());
     if (use_2pass) {
       sdpa_decode_2pass(
-          s, d, lib, q, k, v, o, scale_, do_causal, mask, sinks);
+          s, d, lib, q, k, v, o, scale_, do_causal, mask, sinks, rows);
     } else {
-      sdpa_decode_1pass(s, d, lib, q, k, v, o, scale_, do_causal, mask, sinks);
+      sdpa_decode_1pass(
+          s, d, lib, q, k, v, o, scale_, do_causal, mask, sinks, rows);
     }
   }
 
@@ -399,10 +419,11 @@ class SdpaDecodePrimitive : public Primitive {
   bool is_equivalent(const Primitive& other) const override {
     const auto& rhs = static_cast<const SdpaDecodePrimitive&>(other);
     return scale_ == rhs.scale_ && do_causal_ == rhs.do_causal_ &&
-        has_sinks_ == rhs.has_sinks_;
+        has_sinks_ == rhs.has_sinks_ && has_rows_ == rhs.has_rows_;
   }
 
   bool has_sinks_ = false;
+  bool has_rows_ = false;
 
  private:
   float scale_;
@@ -415,6 +436,7 @@ bool sdpa_decode_supported(
     const mx::array& q,
     const mx::array& k,
     const mx::array& v,
+    const std::optional<mx::array>& rows,
     mx::StreamOrDevice s_) {
   auto s = to_stream(s_);
   if (s.device == Device::cpu) {
@@ -439,13 +461,17 @@ bool sdpa_decode_supported(
   if (!head_dim_ok || k.shape(-1) != qk_dim) {
     return false;
   }
+  if (rows &&
+      ((*rows).ndim() != 1 || (*rows).dtype() != int32 || q.shape(0) != 1)) {
+    return false;
+  }
   const int qL = q.shape(2);
-  const int kL = k.shape(2);
+  const int kL = rows ? (*rows).size() : k.shape(2);
   if (qL < 1 || qL > 8 || qL > kL) {
     return false;
   }
   if (k.shape(0) != q.shape(0) || v.shape(0) != q.shape(0) ||
-      v.shape(1) != k.shape(1) || v.shape(2) != kL) {
+      v.shape(1) != k.shape(1) || v.shape(2) != k.shape(2) || kL < 1) {
     return false;
   }
   const int gqa_factor = q.shape(1) / k.shape(1);
@@ -463,8 +489,10 @@ mx::array sdpa_decode(
     bool causal,
     const std::optional<mx::array>& mask,
     const std::optional<mx::array>& sinks,
+    const std::optional<mx::array>& rows,
     mx::StreamOrDevice s_) {
-  if (!sdpa_decode_supported(q, k, v, s_)) {
+  if (!sdpa_decode_supported(q, k, v, rows, s_) ||
+      (rows && (causal || mask || sinks))) {
     throw std::invalid_argument(
         "[attention.sdpa_decode] unsupported shapes/dtypes for the "
         "decode kernels.");
@@ -478,6 +506,10 @@ mx::array sdpa_decode(
   }
   if (mask.has_value()) {
     inputs.push_back(*mask);
+  }
+  if (rows.has_value()) {
+    primitive->has_rows_ = true;
+    inputs.push_back(*rows);
   }
   Shape out_shape{q.shape(0), q.shape(1), q.shape(2), v.shape(-1)};
   return array(

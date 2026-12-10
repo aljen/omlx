@@ -16,6 +16,7 @@ from collections.abc import Callable
 
 import mlx.core as mx
 
+from omlx.custom_kernels.attention import fast as attention_fast
 from omlx.patches import live_rows
 from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
@@ -2130,6 +2131,24 @@ def _decode_qsa_sdpa(
     )
 
 
+def _decode_qsa_sdpa_rows(
+    queries: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    rows: mx.array,
+    scale: float,
+) -> mx.array | None:
+    """``_decode_qsa_sdpa`` over the stored K/V rows ``rows`` without gathering
+    them first (the same kernel and arithmetic), or None when unsupported."""
+
+    extension = attention_fast._ext
+    if extension is None or not extension.sdpa_decode_supported(
+        queries, keys, values, rows
+    ):
+        return None
+    return extension.sdpa_decode(queries, keys, values, scale, False, rows=rows)
+
+
 def contiguous_causal_gathered_qsa_decode(
     queries: mx.array,
     keys: mx.array | tuple[mx.array, mx.array, mx.array],
@@ -2247,18 +2266,24 @@ def contiguous_causal_gathered_qsa_decode(
             tail = mx.arange(complete_key_len, key_tokens, dtype=mx.int32)[None]
             selected_tokens = mx.concatenate((selected_tokens, tail), axis=-1)
 
-    selected_keys = _gather_qsa_kv(
-        keys, selected_tokens, quantized_kv, kv_group_size, kv_bits, queries.dtype
-    )
-    selected_values = _gather_qsa_kv(
-        values, selected_tokens, quantized_kv, kv_group_size, kv_bits, queries.dtype
-    )
-    output = _decode_qsa_sdpa(
-        queries,
-        selected_keys,
-        selected_values,
-        head_dim**-0.5,
-    )
+    output = None
+    if not quantized_kv:
+        output = _decode_qsa_sdpa_rows(
+            queries, keys, values, selected_tokens.reshape(-1), head_dim**-0.5
+        )
+    if output is None:
+        selected_keys = _gather_qsa_kv(
+            keys, selected_tokens, quantized_kv, kv_group_size, kv_bits, queries.dtype
+        )
+        selected_values = _gather_qsa_kv(
+            values, selected_tokens, quantized_kv, kv_group_size, kv_bits, queries.dtype
+        )
+        output = _decode_qsa_sdpa(
+            queries,
+            selected_keys,
+            selected_values,
+            head_dim**-0.5,
+        )
     return output.transpose(0, 2, 1, 3)
 
 

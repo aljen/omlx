@@ -13,10 +13,13 @@ namespace omlx::attention {
 
 // True when the decode SDPA kernels apply: Metal stream, 4-D fp32/fp16/bf16
 // q/k/v, query length <= 8, supported head dims, GQA fan-out within limits.
+// With rows (1-D int32 stored-token indices, batch one), attention reads only
+// those K/V rows, in that order, as if they had been gathered first.
 bool sdpa_decode_supported(
     const mx::array& q,
     const mx::array& k,
     const mx::array& v,
+    const std::optional<mx::array>& rows = std::nullopt,
     mx::StreamOrDevice s = {});
 
 // Decode-mode scaled dot product attention (port of mlx#4294). Returns an
@@ -30,6 +33,7 @@ mx::array sdpa_decode(
     bool causal,
     const std::optional<mx::array>& mask = std::nullopt,
     const std::optional<mx::array>& sinks = std::nullopt,
+    const std::optional<mx::array>& rows = std::nullopt,
     mx::StreamOrDevice s = {});
 
 } // namespace omlx::attention
