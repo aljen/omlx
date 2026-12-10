@@ -68,8 +68,8 @@ from .config import ModelConfig, TextConfig
 from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
     _gather_dequant_affine_kv_rows,
-    _portable_indexer_head_scores,
     _select_per_thread,
+    indexer_head_scores,
     batched_causal_block_selection,
     batched_indexer_scores_exact,
     contiguous_causal_gathered_qsa,
@@ -3000,7 +3000,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         if 2 <= length <= 4 and (past_len + 1) // ratio > self.indexer.block_topk:
             cache.update_indexer(raw_index_keys, text_position_ids)
             bank = self._singleton_pooled_keys(cache, ratio)
-            grouped_scores = _portable_indexer_head_scores(
+            grouped_scores = indexer_head_scores(
                 index_queries, bank, self.indexer.head_dim
             )
 

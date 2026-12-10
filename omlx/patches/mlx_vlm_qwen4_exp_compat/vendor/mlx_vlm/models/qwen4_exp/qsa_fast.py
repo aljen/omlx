@@ -1638,6 +1638,77 @@ _BANK_SCORE_SOURCE = r"""
 """
 
 
+_BANK_HEAD_SCORE_KERNEL = None
+_BANK_HEAD_SCORE_SOURCE = r"""
+    // q: [L, H, D], bank: [N, D]; out: [L, H, N] FP32 query-head/block products.
+    threadgroup T qs[L * H * D];
+    const uint tid = thread_position_in_threadgroup.x;
+    for (uint i = tid; i < uint(L * H * D); i += threads_per_threadgroup.x) {
+        qs[i] = q[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint n = uint(meta[0]);
+    const uint j = thread_position_in_grid.x;
+    if (j >= n) return;
+    float acc[L * H];
+    for (int a = 0; a < L * H; ++a) acc[a] = 0.0f;
+    const device T* row = bank + size_t(j) * D;
+    for (int d = 0; d < D; ++d) {
+        const float kv = float(row[d]);
+        for (int a = 0; a < L * H; ++a) {
+            acc[a] = fma(float(qs[a * D + d]), kv, acc[a]);
+        }
+    }
+    for (int a = 0; a < L * H; ++a) out[size_t(a) * n + j] = acc[a];
+"""
+
+
+def _bank_indexer_head_scores(queries: mx.array, pooled_keys: mx.array) -> mx.array | None:
+    """``_portable_indexer_head_scores`` read from the bf16 bank in one pass, or None."""
+    global _BANK_HEAD_SCORE_KERNEL
+    batch, rows, heads, dim = queries.shape
+    blocks = pooled_keys.shape[1]
+    if (
+        batch != 1
+        or rows > _BANK_SCORE_MAX_ROWS
+        or pooled_keys.dtype != queries.dtype
+        or queries.dtype not in {mx.float16, mx.bfloat16}
+        or rows * heads * dim * 2 > 32768
+    ):
+        return None
+    if _BANK_HEAD_SCORE_KERNEL is None:
+        _BANK_HEAD_SCORE_KERNEL = mx.fast.metal_kernel(
+            name="omlx_qwen4_qsa_bank_head_scores",
+            input_names=["q", "bank", "meta"],
+            output_names=["out"],
+            source=_BANK_HEAD_SCORE_SOURCE,
+            ensure_row_contiguous=True,
+        )
+    threads = _BANK_SCORE_THREADS
+    return _BANK_HEAD_SCORE_KERNEL(
+        inputs=[queries, pooled_keys, mx.array([blocks], dtype=mx.int32)],
+        template=[("T", queries.dtype), ("L", rows), ("H", heads), ("D", dim)],
+        grid=(threads * (-(-blocks // threads)), 1, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(1, rows, heads, blocks)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+# Up to this many query rows the one-pass bf16 bank kernel beats the FP32 GEMM.
+_BANK_HEAD_SCORE_MAX_ROWS = 4
+
+
+def indexer_head_scores(queries: mx.array, pooled_keys: mx.array, head_dim: int) -> mx.array:
+    """``_portable_indexer_head_scores``, from the bf16 bank in one pass for a
+    few query rows (the same products bit for bit)."""
+    if queries.shape[1] <= _BANK_HEAD_SCORE_MAX_ROWS:
+        scores = _bank_indexer_head_scores(queries, pooled_keys)
+        if scores is not None:
+            return scores
+    return _portable_indexer_head_scores(queries, pooled_keys, head_dim)
+
+
 def _bank_indexer_scores(
     queries: mx.array, pooled_keys: mx.array, visible_blocks: mx.array
 ) -> mx.array | None:
@@ -2135,7 +2206,7 @@ def contiguous_causal_gathered_qsa_decode(
     selected_tokens = None
     if block_scores is None:
         if head_scores is None:
-            head_scores = _portable_indexer_head_scores(
+            head_scores = indexer_head_scores(
                 index_queries, pooled_index_keys, indexer_head_dim
             )
         if index_queries.shape[1] < _NATIVE_TOPK_MIN_ROWS:

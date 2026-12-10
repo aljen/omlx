@@ -364,3 +364,18 @@ def test_qwen4_qsa_nax_scores_rank_like_the_fp32_reference(rows, pooled, offset)
     err = mx.where(valid, mx.abs(actual - expected), 0.0)
     assert mx.max(err).item() <= 1e-5 * mx.max(mx.abs(mx.where(valid, expected, 0.0))).item()
     assert mx.array_equal(_topk_sets(actual, 64), _topk_sets(expected, 64)).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("rows", [1, 4])
+def test_bank_head_scores_match_fp32_gemm_bit_for_bit(dtype, rows):
+    mx.random.seed(3)
+    queries = (mx.random.normal((1, rows, 4, 128)) * 0.3).astype(dtype)
+    bank = (mx.random.normal((1, 5003, 128)) * 0.3).astype(dtype)
+
+    actual = qsa_fast.indexer_head_scores(queries, bank, 128)
+    expected = qsa_fast._portable_indexer_head_scores(queries, bank, 128)
+    mx.eval(actual, expected)
+
+    assert actual.shape == (1, rows, 4, 5003)
+    assert mx.array_equal(actual, expected).item()
