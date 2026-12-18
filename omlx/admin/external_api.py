@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -45,6 +46,7 @@ PROTECTED_EXTRA_BODY_FIELDS = frozenset({
     "stream_options",
     "max_tokens",
     "temperature",
+    "cache_salt",
     "api_key",
     "authorization",
 })
@@ -370,9 +372,12 @@ class ExternalAPIClient:
 
         Requires the endpoint to return usage via stream_options
         (include_usage); raises ExternalEndpointError otherwise because
-        token counts cannot be measured accurately without it.
+        token counts cannot be measured accurately without it. The request
+        keeps out of the server's prefix cache: oMLX reads ``X-oMLX-Cache``,
+        Splash and vLLM a ``cache_salt`` no other request shares.
         """
         body = self._build_body(messages, max_tokens, temperature, stream=True)
+        body["cache_salt"] = uuid.uuid4().hex
         start_time = time.perf_counter()
         first_content_time: Optional[float] = None
         last_content_time: Optional[float] = None
@@ -381,7 +386,7 @@ class ExternalAPIClient:
 
         try:
             async with self._client.stream(
-                "POST", self._chat_url, json=body
+                "POST", self._chat_url, json=body, headers={"X-oMLX-Cache": "off"}
             ) as response:
                 if response.status_code != 200:
                     error_body = await response.aread()

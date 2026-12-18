@@ -765,34 +765,52 @@ def _load_bench_corpus(
     return corpus
 
 
+def _corpus_text(
+    context_profile: BenchmarkContextProfile | str, index: int, chars: int
+) -> str:
+    """``chars`` characters of the corpus, the same on every call.
+
+    Index 0 starts at the corpus start. The concurrent requests of a batch
+    start at evenly spaced lines, so each continues text of its own and picks
+    its own experts and drafts; prompts that differ only in their first
+    tokens would converge to the same output.
+    """
+    corpus = _load_bench_corpus(context_profile)
+    start = len(corpus) * (index % max(VALID_BATCH_SIZES)) // max(VALID_BATCH_SIZES)
+    if start:
+        start = corpus.find("\n", start) + 1
+    rotated = corpus[start:] + corpus[:start]
+    repeats = (chars + len(rotated) - 1) // len(rotated)
+    return (rotated * repeats)[:chars]
+
+
 def _generate_prompt(
     tokenizer: Any,
     target_tokens: int,
     context_profile: (
         BenchmarkContextProfile | str
     ) = BenchmarkContextProfile.CODE_PYTHON,
+    index: int = 0,
 ) -> list[int]:
     """Generate exactly ``target_tokens`` benchmark-corpus token IDs.
 
-    Uses a unique UUID prefix to prevent SSD cache hits from previous sessions.
-    The prefix and corpus are encoded together so tokenizer boundary merges and
-    special-token insertion happen exactly once. The token IDs are passed to the
-    engine directly; decoding them back to text would make exact length depend
-    on tokenizer round-trip behavior.
+    The same arguments give the same tokens on every run, so greedy output and
+    speculative acceptance repeat; ``index`` sets apart the concurrent requests
+    of a batch (see ``_corpus_text``). Runs bypass the prefix cache instead of
+    making prompts unique. The token IDs are passed to the engine directly;
+    decoding them back to text would make exact length depend on tokenizer
+    round-trip behavior.
     """
     if target_tokens <= 0:
         raise ValueError("target_tokens must be positive")
 
-    unique_prefix = f"BENCH-{uuid.uuid4().hex} "
     profile = BenchmarkContextProfile(context_profile)
     spec = BENCHMARK_CONTEXT_PROFILES[profile]
-    corpus = _load_bench_corpus(profile)
 
     target_chars = max(round(target_tokens * spec.chars_per_token), 1)
     for _ in range(_PROMPT_BUILD_MAX_ATTEMPTS):
-        repeats = (target_chars + len(corpus) - 1) // len(corpus)
-        body = (corpus * repeats)[:target_chars]
-        tokens = [int(token) for token in tokenizer.encode(unique_prefix + body)]
+        text = _corpus_text(profile, index, target_chars)
+        tokens = [int(token) for token in tokenizer.encode(text)]
         if len(tokens) >= target_tokens:
             return tokens[:target_tokens]
         if not tokens:
@@ -818,21 +836,15 @@ def _generate_external_prompt(
     context_profile: (
         BenchmarkContextProfile | str
     ) = BenchmarkContextProfile.CODE_PYTHON,
+    index: int = 0,
 ) -> str:
-    """Generate an approximately target_tokens-long prompt without a tokenizer.
-
-    Uses a unique UUID prefix so remote prefix caches cannot skew results.
-    """
-    unique_prefix = f"BENCH-{uuid.uuid4().hex} "
+    """Generate an approximately target_tokens-long prompt without a tokenizer,
+    the same on every run (see ``_corpus_text``)."""
     profile = BenchmarkContextProfile(context_profile)
     spec = BENCHMARK_CONTEXT_PROFILES[profile]
-    corpus = _load_bench_corpus(profile)
-    target_chars = max(
-        0,
-        round(target_tokens * spec.chars_per_token) - len(unique_prefix),
+    return _corpus_text(
+        profile, index, max(1, round(target_tokens * spec.chars_per_token))
     )
-    repeats = (target_chars + len(corpus) - 1) // len(corpus)
-    return unique_prefix + (corpus * repeats)[:target_chars]
 
 
 def _compute_single_metrics(
@@ -1071,7 +1083,7 @@ async def _run_single_test(
             temperature=0.0,
             top_p=1.0,
             ignore_eos=True,
-            skip_cache_store=True,
+            bypass_prefix_cache=True,
             benchmark_trace=True,
             benchmark_ane_sequence_length=int(
                 (ane_trace_config or {}).get("sequence_length", 0) or 0
@@ -1375,9 +1387,8 @@ async def _run_batch_test(
     aggregate throughput including pp TPS and tg TPS.
 
     Args:
-        prompts: List of prompts (one per request). For same-prompt tests,
-                 all entries are identical. For different-prompt tests, each
-                 has a unique UUID prefix.
+        prompts: List of prompts (one per request), each with its own index
+                 prefix.
         prompt_tokens: Number of prompt tokens per request (for pp TPS calc).
     """
     from ..request import SamplingParams
@@ -1417,7 +1428,7 @@ async def _run_batch_test(
         request_id = await engine_core.add_request(
             prompt=prompt,
             sampling_params=sampling_params,
-            skip_cache_store=True,
+            bypass_prefix_cache=True,
         )
 
         async for output in engine_core.stream_outputs(request_id):
@@ -1660,12 +1671,10 @@ class _ChatBenchmark:
             return cls(engine, context_profile)
         return None
 
-    def prompt(self, target_tokens: int) -> str:
+    def prompt(self, target_tokens: int, index: int = 0) -> str:
         spec = BENCHMARK_CONTEXT_PROFILES[self.context_profile]
-        corpus = _load_bench_corpus(self.context_profile)
         target_chars = max(round(target_tokens * spec.chars_per_token * 2), 1)
-        repeats = (target_chars + len(corpus) - 1) // len(corpus)
-        text = f"BENCH-{uuid.uuid4().hex} " + (corpus * repeats)[:target_chars]
+        text = _corpus_text(self.context_profile, index, target_chars)
         ids = self.tokenizer.encode(text, add_special_tokens=False)[
             : max(1, target_tokens - self.overhead)
         ]
@@ -1714,7 +1723,7 @@ class _ChatBenchmark:
         return await self._measure(test, 1)
 
     async def batch(self, batch_size: int, max_tokens: int) -> dict:
-        prompts = [self.prompt(1024) for _ in range(batch_size)]
+        prompts = [self.prompt(1024, index) for index in range(batch_size)]
         test = _run_external_batch_test(
             client=self.client,
             prompts=prompts,
@@ -2367,7 +2376,10 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 else 8
             )
             async for _ in engine.stream_generate(
-                prompt=warmup_prompt, max_tokens=warmup_max_tokens, temperature=0.0
+                prompt=warmup_prompt,
+                max_tokens=warmup_max_tokens,
+                temperature=0.0,
+                bypass_prefix_cache=True,
             ):
                 pass
             logger.info(
@@ -2552,11 +2564,10 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
 
 
         # Phase 4: Batch tests
-        # Each request has a unique UUID prefix (no cache hits)
         max_batch = max(request.batch_sizes) if request.batch_sizes else 0
         batch_prompts = [
-            _generate_prompt(tokenizer, 1024, request.context_profile)
-            for _ in range(max_batch)
+            _generate_prompt(tokenizer, 1024, request.context_profile, index)
+            for index in range(max_batch)
         ]
 
         # Skip batch tests for engines without scheduler core (e.g. VLM/Diffusion)
@@ -2869,8 +2880,8 @@ async def _run_external_benchmark(run: BenchmarkRun) -> None:
             batch_metrics = await _run_external_batch_test(
                 client=client,
                 prompts=[
-                    _generate_external_prompt(1024, request.context_profile)
-                    for _ in range(batch_size)
+                    _generate_external_prompt(1024, request.context_profile, index)
+                    for index in range(batch_size)
                 ],
                 max_tokens=request.generation_length,
                 batch_size=batch_size,

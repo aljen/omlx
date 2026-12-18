@@ -117,7 +117,17 @@
                                         </label>
                                     </template>
                                 </div>
-                                <p class="text-xs text-neutral-400 mt-1.5">{{ t('bench.config.generation_hint') }}</p>
+                                <div class="flex items-center gap-3 mt-3">
+                                    <label for="bench-generation-length" class="text-sm text-neutral-600">{{ t('bench.config.generation_length') }}</label>
+                                    <select id="bench-generation-length"
+                                            x-model.number="benchGenerationLength"
+                                            class="px-3 py-1.5 bg-white border border-neutral-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent">
+                                        <template x-for="tg in [128, 512, 1024]" :key="tg">
+                                            <option :value="tg" x-text="'TG' + tg" :selected="tg === benchGenerationLength"></option>
+                                        </template>
+                                    </select>
+                                </div>
+                                <p class="text-xs text-neutral-400 mt-1.5">{{ t('bench.config.generation_length_hint') }}</p>
                                 <label class="inline-flex items-start gap-2 cursor-pointer mt-3">
                                     <input type="checkbox"
                                            x-model="benchAlignPromptToAne"
