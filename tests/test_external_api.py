@@ -124,6 +124,7 @@ class TestExternalEndpointConfig:
             "stream_options",
             "max_tokens",
             "temperature",
+            "cache_salt",
             "api_key",
             "authorization",
             "Authorization",
@@ -165,6 +166,7 @@ class TestStreamChatCompletion:
         def handler(request):
             captured["body"] = json.loads(request.content)
             captured["auth"] = request.headers.get("authorization")
+            captured["cache"] = request.headers.get("x-omlx-cache")
             return httpx.Response(
                 200,
                 content=_sse_body([
@@ -195,6 +197,35 @@ class TestStreamChatCompletion:
         assert captured["auth"] == f"Bearer {API_KEY}"
         assert captured["body"]["stream"] is True
         assert captured["body"]["stream_options"] == {"include_usage": True}
+
+    async def test_each_request_keeps_out_of_the_server_prefix_cache(self):
+        """Benchmark prompts repeat across runs, so the server must not serve
+        them from its prefix cache: oMLX reads the header, Splash and vLLM a
+        salt no other request shares."""
+        seen = []
+
+        def handler(request):
+            seen.append(
+                (request.headers.get("x-omlx-cache"), json.loads(request.content)["cache_salt"])
+            )
+            return httpx.Response(
+                200,
+                content=_sse_body([_content_chunk("x"), _usage_chunk(prompt=10, completion=1)]),
+            )
+
+        client = _client(handler)
+        try:
+            for _ in range(2):
+                await client.stream_chat_completion(
+                    messages=[{"role": "user", "content": "hi"}],
+                    max_tokens=1,
+                    temperature=0.0,
+                )
+        finally:
+            await client.aclose()
+
+        assert [header for header, _ in seen] == ["off", "off"]
+        assert len({salt for _, salt in seen}) == 2
 
     async def test_missing_usage_is_hard_error(self):
         def handler(request):

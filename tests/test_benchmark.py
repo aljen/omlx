@@ -208,16 +208,14 @@ class TestGeneratePrompt:
         with pytest.raises(ValueError, match="must be positive"):
             _generate_prompt(MagicMock(), 0)
 
-    def test_uuid_prefix_uniqueness(self):
-        """Verify each generated prompt has a unique UUID prefix."""
+    def test_index_sets_apart_prompts_that_repeat_across_calls(self):
         tokenizer = _WordTokenizer()
 
-        prompts = set()
-        for _ in range(10):
-            prompt = _generate_prompt(tokenizer, 100)
-            prompts.add(tuple(prompt))
+        repeats = {tuple(_generate_prompt(tokenizer, 100)) for _ in range(3)}
+        indexed = {tuple(_generate_prompt(tokenizer, 100, index=i)) for i in range(8)}
 
-        assert len(prompts) == 10
+        assert len(repeats) == 1
+        assert len(indexed) == 8
 
 
 class _WordTokenizer:
@@ -277,14 +275,18 @@ class TestPromptRealism:
         distinct_ratio = len(windows) / (len(ids) - window)
         assert distinct_ratio > 0.5
 
-    def test_prompt_deterministic_apart_from_uuid_prefix(self):
+    def test_batch_requests_continue_text_of_their_own(self):
+        """Prompts that differ only in their first tokens converge to the same
+        output; each batch request reads its own part of the corpus."""
         tokenizer = _WordTokenizer()
-        first = _generate_prompt(tokenizer, 512, BenchmarkContextProfile.NOVEL_EN)
-        second = _generate_prompt(tokenizer, 512, BenchmarkContextProfile.NOVEL_EN)
-        assert first[0] != second[0]
-        assert first[1:] == second[1:]
+        prompts = [
+            _generate_prompt(tokenizer, 512, BenchmarkContextProfile.NOVEL_EN, index)
+            for index in range(8)
+        ]
+        tails = {tuple(prompt[-64:]) for prompt in prompts}
+        assert len(tails) == 8
 
-    def test_prefix_and_corpus_are_encoded_together(self):
+    def test_first_prompt_is_the_corpus_start_with_nothing_added(self):
         tokenizer = _WordTokenizer()
         encoded_texts = []
         original_encode = tokenizer.encode
@@ -296,8 +298,7 @@ class TestPromptRealism:
         tokenizer.encode = recording_encode
         _generate_prompt(tokenizer, 256, BenchmarkContextProfile.NOVEL_EN)
         assert encoded_texts
-        assert all(text.startswith("BENCH-") for text in encoded_texts)
-        assert all("Call me Ishmael." in text for text in encoded_texts)
+        assert all(text.startswith("Call me Ishmael.") for text in encoded_texts)
 
     def test_external_prompt_is_not_repetitive(self):
         from omlx.admin.benchmark import _generate_external_prompt
@@ -458,7 +459,7 @@ class TestRunSingleTest:
             pp_len=1024,
         )
 
-        assert engine.kwargs["skip_cache_store"] is True
+        assert engine.kwargs["bypass_prefix_cache"] is True
 
     @pytest.mark.asyncio
     async def test_rejects_engine_reported_prompt_length(self):
@@ -637,14 +638,14 @@ class TestRunBatchTest:
         class Core:
             def __init__(self):
                 self.prompts = {}
-                self.skip_cache_store = []
+                self.bypass_prefix_cache = []
 
             async def add_request(
-                self, prompt, sampling_params, skip_cache_store=False
+                self, prompt, sampling_params, bypass_prefix_cache=False
             ):
                 request_id = f"request-{len(self.prompts)}"
                 self.prompts[request_id] = prompt
-                self.skip_cache_store.append(skip_cache_store)
+                self.bypass_prefix_cache.append(bypass_prefix_cache)
                 return request_id
 
             async def stream_outputs(self, request_id):
@@ -668,7 +669,7 @@ class TestRunBatchTest:
         )
 
         assert list(core.prompts.values()) == prompts
-        assert core.skip_cache_store == [True, True]
+        assert core.bypass_prefix_cache == [True, True]
         assert metrics["batch_size"] == 2
 
     @pytest.mark.asyncio
@@ -1067,6 +1068,55 @@ class TestBenchmarkEngineSelection:
         # exactly 2,048 tokens for the ANE-eligible prefill invocation.
         assert len(engine.calls[0]["prompt"]) == 2049
         assert len(engine.calls[1]["prompt"]) == 1024
+
+    @pytest.mark.asyncio
+    async def test_runs_repeat_their_prompts_and_bypass_the_prefix_cache(self):
+        """Greedy output, and with it draft acceptance, repeats only for the
+        same prompt; the cache must not serve it instead."""
+
+        class WordTokenizer:
+            def encode(self, text):
+                return [hash(word) % 50000 for word in text.split()]
+
+        class RecordingEngine(_FakeBenchEngine):
+            tokenizer = WordTokenizer()
+
+            def __init__(self):
+                self.calls = []
+
+            async def stream_generate(self, **kwargs):
+                self.calls.append(kwargs)
+                yield SimpleNamespace(
+                    completion_tokens=1,
+                    prompt_tokens=len(kwargs["prompt"]),
+                    cached_tokens=0,
+                    new_text="x",
+                    finished=True,
+                    finish_reason="length",
+                )
+
+        prompts = []
+        for attempt in range(2):
+            engine = RecordingEngine()
+            run = BenchmarkRun(
+                bench_id=f"bench-repeat-{attempt}",
+                request=BenchmarkRequest(
+                    model_id="test-model",
+                    prompt_lengths=[1024, 4096],
+                    generation_length=1,
+                ),
+            )
+            with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
+                await run_benchmark(run, _FakeBenchEnginePool(engine=engine))
+            assert run.status == "completed"
+            assert [call["bypass_prefix_cache"] for call in engine.calls] == [
+                True,
+                True,
+                True,
+            ]
+            prompts.append([call["prompt"] for call in engine.calls])
+
+        assert prompts[0] == prompts[1]
 
 
 # =============================================================================
@@ -2082,13 +2132,11 @@ class TestGenerateExternalPrompt:
         assert len(long) == 4096 * 4
         assert len(long) > len(short) * 3
 
-    def test_unique_prefix(self):
+    def test_repeats_across_runs_and_differs_by_index(self):
         from omlx.admin.benchmark import _generate_external_prompt
 
-        a = _generate_external_prompt(1024)
-        b = _generate_external_prompt(1024)
-        assert a.startswith("BENCH-")
-        assert a != b
+        assert _generate_external_prompt(1024) == _generate_external_prompt(1024)
+        assert len({_generate_external_prompt(1024, index=i) for i in range(8)}) == 8
 
 
 class TestRunExternalBenchmark:
@@ -2539,7 +2587,7 @@ class _CappedCore:
         now = _STREAM_NOW.get()
         return self.latest if now is None else now
 
-    async def add_request(self, prompt, sampling_params, skip_cache_store=False):
+    async def add_request(self, prompt, sampling_params, bypass_prefix_cache=False):
         request_id = f"request-{len(self._requests)}"
         self._requests[request_id] = (
             len(prompt),
