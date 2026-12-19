@@ -1802,6 +1802,7 @@ class SplashEngine(BaseEngine):
             "seed",
             "response_format",
             "ignore_eos",
+            "cache_salt",
         ):
             if kwargs.get(key) is not None:
                 body[key] = kwargs[key]

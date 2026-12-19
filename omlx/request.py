@@ -12,6 +12,8 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
+from .cache.paged_cache import salted_key_ranges
+
 if TYPE_CHECKING:
     from .cache.paged_cache import BlockTable
 
@@ -271,6 +273,7 @@ class Request:
         None  # [(token_start, cumulative_image_hash)]
     )
     rope_deltas: float = 0.0  # Per-request mRoPE position delta (set after VLM prefill)
+    cache_salt: Optional[str] = None  # Shares cached prompts only within the salt
 
     @property
     def lora_cache_keys(self) -> Optional[Tuple[str, str]]:
@@ -278,11 +281,22 @@ class Request:
         return None if self.adapter is None else ("lora", self.adapter)
 
     @property
+    def cache_salt_keys(self) -> Tuple[str, ...]:
+        """The request's cache_salt as prefix cache extra_keys, empty without one."""
+        return (f"cache_salt:{self.cache_salt}",) if self.cache_salt else ()
+
+    @property
+    def text_cache_keys(self) -> Optional[Tuple[str, ...]]:
+        """The salt and the LoRA adapter, as prefix cache extra_keys."""
+        return (self.cache_salt_keys + (self.lora_cache_keys or ())) or None
+
+    @property
     def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """Whole-request image hash or LoRA adapter wrapped as extra_keys tuple."""
+        """Whole-request cache keys: the salt and the image hash, or the salt
+        and the LoRA adapter."""
         if self.vlm_image_hash:
-            return (self.vlm_image_hash,)
-        return self.lora_cache_keys
+            return self.cache_salt_keys + (self.vlm_image_hash,)
+        return self.text_cache_keys
 
     @property
     def vlm_extra_key_token_start_for_cache(self) -> Optional[int]:
@@ -295,12 +309,19 @@ class Request:
     def vlm_extra_key_ranges_for_cache(
         self,
     ) -> Optional[List[Tuple[int, Tuple[str, ...]]]]:
-        """Segmented VLM cache key ranges for per-image-turn keying."""
-        if not self.vlm_cache_key_ranges:
-            return None
-        return [
-            (start, (image_hash,)) for start, image_hash in self.vlm_cache_key_ranges
-        ]
+        """Segmented cache key ranges: per-image-turn keying, and the salt
+        from token 0 when the image keys start later."""
+        ranges = None
+        if self.vlm_cache_key_ranges:
+            ranges = [
+                (start, (image_hash,))
+                for start, image_hash in self.vlm_cache_key_ranges
+            ]
+        elif self.cache_salt and self.vlm_image_hash:
+            ranges = [(self.vlm_cache_key_start, (self.vlm_image_hash,))]
+        if self.cache_salt and ranges:
+            return salted_key_ranges(self.cache_salt, ranges)
+        return ranges
 
     # Metadata
     finish_reason: Optional[str] = None

@@ -4,8 +4,13 @@
 import time
 import uuid
 from enum import Enum
+from typing import Annotated, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+# Prefix cache scope, as vLLM, SGLang and Splash take it: only requests of the
+# same salt share cached prompts.
+CacheSalt = Annotated[Optional[str], Field(min_length=1, max_length=1024)]
 
 
 class IDPrefix(str, Enum):

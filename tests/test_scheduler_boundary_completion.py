@@ -290,13 +290,21 @@ def _tiny_rotating_model():
 
 
 def _run_through_scheduler(
-    scheduler, tokens, marker, request_id, system_end=0, max_tokens=1, persists=False
+    scheduler,
+    tokens,
+    marker,
+    request_id,
+    system_end=0,
+    max_tokens=1,
+    persists=False,
+    cache_salt=None,
 ):
     """Serve one request end to end: prefix lookup, prefill, decode, store."""
     request = Request(
         request_id=request_id,
         prompt=list(tokens),
         sampling_params=SamplingParams(max_tokens=max_tokens, temperature=0),
+        cache_salt=cache_salt,
     )
     scheduler.add_request(request)
     request.generation_prompt_start = marker
@@ -943,6 +951,31 @@ def test_client_cancel_keeps_external_prefill_progress(
         )
     finally:
         scheduler.shutdown()
+
+
+def test_cached_prompts_are_shared_only_within_their_cache_salt(
+    mock_tokenizer, tmp_path
+):
+    """A salted request reuses only what requests of the same salt stored, as
+    vLLM and Splash scope cache_salt; an unsalted one never sees salted blocks."""
+    _model, scheduler, _prefix = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "gdn"
+    )
+    document = list(range(3, 16))
+    probe = document[:12] + [30, 31]
+    try:
+        _run_through_scheduler(scheduler, document, len(document) - 1, "store", cache_salt="a")
+        assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+        cached = {
+            salt: _run_through_scheduler(
+                scheduler, probe, len(probe) - 1, f"probe-{salt}", cache_salt=salt
+            ).cached_tokens
+            for salt in ("b", None, "a")
+        }
+    finally:
+        scheduler.shutdown()
+
+    assert cached == {"b": 0, None: 0, "a": 12}
 
 
 @pytest.mark.parametrize("bypass", [False, True])

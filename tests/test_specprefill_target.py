@@ -139,6 +139,7 @@ def _run(
     selected_indices: list[int],
     cached_tokens: int = 0,
     adapter: str | None = None,
+    cache_salt: str | None = None,
     request_prompt_cache: list[Any] | None = None,
     conversation_start: int = 1_000,
     extract_cache_states: target_workflow.ExtractCacheStates | None = None,
@@ -252,6 +253,7 @@ def _run(
                 prompt=all_tokens,
                 sampling_params=SamplingParams(),
                 adapter=adapter,
+                cache_salt=cache_salt,
                 cached_tokens=cached_tokens,
                 num_prompt_tokens=cached_tokens + len(all_tokens),
                 prompt_cache=request_prompt_cache,
@@ -461,6 +463,23 @@ def test_static_prefix_reuse_requires_the_same_adapter():
             conversation_token_count=12,
             selected_indices=[0, 5, 10],
             adapter=adapter,
+            exact_prefix_cache=cache,
+            static_prefix_tokens=list(range(5)),
+            extract_cache_states=_extract_cache_states,
+        )
+        hits.append(result.static_prefix_cached_tokens)
+    assert hits == [0, 0, 5, 0, 0]
+
+
+def test_static_prefix_reuse_requires_the_same_cache_salt():
+    cache = _TieredExactPrefixCache()
+    hits = []
+    for salt in (None, "a", "a", "b", None):
+        result, _, _ = _run(
+            system_token_count=5,
+            conversation_token_count=12,
+            selected_indices=[0, 5, 10],
+            cache_salt=salt,
             exact_prefix_cache=cache,
             static_prefix_tokens=list(range(5)),
             extract_cache_states=_extract_cache_states,

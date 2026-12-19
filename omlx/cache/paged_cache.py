@@ -76,6 +76,20 @@ def resolve_block_extra_keys(
     return None
 
 
+def salted_key_ranges(
+    cache_salt: str, key_ranges: Optional[List[Tuple[int, Tuple[Any, ...]]]] = None
+) -> List[Tuple[int, Tuple[Any, ...]]]:
+    """``key_ranges`` with ``cache_salt`` in every block's keys, from token 0.
+
+    Requests share cached blocks only when their salts match, as vLLM and
+    Splash scope ``cache_salt``.
+    """
+    salt = f"cache_salt:{cache_salt}"
+    return [(0, (salt,))] + [
+        (start, (salt, *keys)) for start, keys in key_ranges or []
+    ]
+
+
 # Tail index bounds. Entries are advisory and verified on every lookup.
 _TAIL_INDEX_PER_PARENT = 32
 _TAIL_INDEX_MAX_PARENTS = 4096

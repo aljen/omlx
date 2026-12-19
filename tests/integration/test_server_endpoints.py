@@ -3751,15 +3751,15 @@ class TestCacheStoreHeader:
     @pytest.mark.parametrize("value", ["off", "OFF", " off "])
     def test_off_skips_cache_store(self, value):
         request = SimpleNamespace(headers=Headers({"x-omlx-cache-store": value}))
-        assert _cache_kwargs(request) == {"skip_cache_store": True}
+        assert _cache_kwargs(request, None) == {"skip_cache_store": True}
 
     @pytest.mark.parametrize(
         "headers", [{}, {"x-omlx-cache-store": "on"}, {"x-omlx-cache-store": "false"}]
     )
     def test_other_values_keep_default(self, headers):
         request = SimpleNamespace(headers=Headers(headers))
-        assert _cache_kwargs(request) == {}
-        assert _cache_kwargs(None) == {}
+        assert _cache_kwargs(request, None) == {}
+        assert _cache_kwargs(None, None) == {}
 
     @pytest.mark.parametrize(
         "path,body",
@@ -3813,3 +3813,20 @@ class TestCacheStoreHeader:
         assert response.status_code == 200
         assert recorded and "skip_cache_store" not in recorded[-1]
         assert "bypass_prefix_cache" not in recorded[-1]
+        assert "cache_salt" not in recorded[-1]
+
+        recorded.clear()
+        response = client.post(path, json={**body, "cache_salt": "tenant-a"})
+        assert response.status_code == 200
+        assert recorded[-1].get("cache_salt") == "tenant-a"
+
+        recorded.clear()
+        response = client.post(
+            path, json={**body, "cache_salt": "tenant-a"}, headers={"X-oMLX-Cache": "off"}
+        )
+        assert response.status_code == 200
+        assert recorded[-1].get("bypass_prefix_cache") is True
+        assert "cache_salt" not in recorded[-1]
+
+        rejected = client.post(path, json={**body, "cache_salt": ""})
+        assert rejected.status_code == (400 if path == "/v1/messages" else 422)

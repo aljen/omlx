@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, model_serializer, model_validator
 
-from .shared_models import IDPrefix, generate_id, get_unix_timestamp
+from .shared_models import CacheSalt, IDPrefix, generate_id, get_unix_timestamp
 
 
 # =============================================================================
@@ -98,6 +98,7 @@ class ResponsesRequest(BaseModel):
 
     model: str
     input: Optional[Union[str, List[InputItem]]] = None
+    cache_salt: CacheSalt = None
     instructions: Optional[str] = None
     temperature: Optional[float] = None
     top_p: Optional[float] = None
