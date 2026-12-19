@@ -127,7 +127,7 @@ def run_specprefill_target_prefill(
                     f"{request.request_id}:specprefill-static-restore",
                     full_static_prefix_tokens,
                     promote_to_hot_cache=promote_static_prefix_to_hot_cache,
-                    extra_keys=request.lora_cache_keys,
+                    extra_keys=request.text_cache_keys,
                 )
                 if restored_cache is not None:
                     restore_cache = getattr(target_model, "restore_cache", None)
@@ -196,7 +196,7 @@ def run_specprefill_target_prefill(
                             list(static_prefix_tokens),
                             extracted_states,
                             model_cache_config=model_cache_config,
-                            extra_keys=request.lora_cache_keys,
+                            extra_keys=request.text_cache_keys,
                         )
                 except Exception as error:
                     log.debug(

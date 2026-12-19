@@ -829,6 +829,7 @@ class EngineCore:
         tools: list[dict[str, Any]] | None = None,
         bypass_prefix_cache: bool = False,
         adapter: str | None = None,
+        cache_salt: Optional[str] = None,
     ) -> str:
         """
         Add a request for processing.
@@ -870,6 +871,7 @@ class EngineCore:
             vlm_cache_key_ranges=vlm_cache_key_ranges,
             skip_cache_store=skip_cache_store,
             bypass_prefix_cache=bypass_prefix_cache,
+            cache_salt=cache_salt,
             preserve_reasoning=preserve_reasoning,
             benchmark_trace=benchmark_trace,
             benchmark_ane_sequence_length=benchmark_ane_sequence_length,

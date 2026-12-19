@@ -1521,6 +1521,12 @@ class TestRequestTranslation:
             kwargs=kwargs,
         )
 
+    def test_request_body_passes_the_cache_salt_to_splash(self, tmp_path):
+        """Splash scopes its prefix cache by cache_salt itself."""
+        body = self._body_with(tmp_path, "1.8.2", {"cache_salt": "tenant-a"})
+        assert body["cache_salt"] == "tenant-a"
+        assert "cache_salt" not in self._body_with(tmp_path, "1.8.2", {})
+
     def test_request_body_passes_the_thinking_budget(self, tmp_path):
         body = self._body_with(tmp_path, "1.3.2", {"thinking_budget": 4096})
 

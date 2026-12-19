@@ -17,6 +17,7 @@ from pydantic import AliasChoices, BaseModel, Field, field_validator, model_vali
 
 from omlx.api.shared_models import (
     BaseUsage,
+    CacheSalt,
     IDPrefix,
     generate_id,
     get_unix_timestamp,
@@ -337,6 +338,7 @@ class ChatCompletionRequest(BaseModel):
 
     model: str
     messages: List[Message]
+    cache_salt: CacheSalt = None
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
@@ -532,6 +534,7 @@ class CompletionRequest(BaseModel):
 
     model: str
     prompt: Union[str, List[str]]
+    cache_salt: CacheSalt = None
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None

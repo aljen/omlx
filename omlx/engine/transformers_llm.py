@@ -43,7 +43,7 @@ from ..adapter.output_parser import detect_output_parser, repair_tool_parser
 from ..api.thinking import final_turn_start
 from ..api.tool_calling import convert_tools_for_template
 from ..cache.boundary_snapshot_store import BoundarySnapshotSSDStore
-from ..cache.paged_cache import PagedCacheManager
+from ..cache.paged_cache import PagedCacheManager, salted_key_ranges
 from ..cache.paged_ssd_cache import PagedSSDCacheManager
 from ..cache.prefix_cache import BlockAwarePrefixCache
 from ..cache.stats import PrefixCacheStats
@@ -501,6 +501,13 @@ class _Sequence:
     answer_start: int = 0
     stopped_on_text: bool = False
 
+    @property
+    def cache_key_ranges(self) -> list[tuple[int, tuple[str, ...]]] | None:
+        ranges = self.vision.cache_key_ranges if self.vision else None
+        if self.request.cache_salt:
+            return salted_key_ranges(self.request.cache_salt, ranges)
+        return ranges
+
 
 class _TorchRunner:
     def __init__(
@@ -729,7 +736,7 @@ class _TorchRunner:
                     prefix_cache.lookup,
                     request.request_id,
                     tokens,
-                    seq.vision.cache_key_ranges if seq.vision else None,
+                    seq.cache_key_ranges,
                 )
             )
         seq.cache = (
@@ -1088,7 +1095,7 @@ class _TorchRunner:
             seq.snapshots,
             terminal,
             shared_tokens,
-            seq.vision.cache_key_ranges if seq.vision else None,
+            seq.cache_key_ranges,
         )
         future.add_done_callback(
             functools.partial(_log_store_failure, request.request_id)
@@ -1215,6 +1222,7 @@ class TransformersEngineCore(EngineCore):
         tools: list[dict[str, Any]] | None = None,
         skip_cache_store: bool = False,
         bypass_prefix_cache: bool = False,
+        cache_salt: str | None = None,
         preserve_reasoning: bool = False,
         generation_prompt_text: str | None = None,
         generation_prompt_persists: bool = False,
@@ -1230,6 +1238,7 @@ class TransformersEngineCore(EngineCore):
             tools=tools,
             skip_cache_store=skip_cache_store,
             bypass_prefix_cache=bypass_prefix_cache,
+            cache_salt=cache_salt,
             preserve_reasoning=preserve_reasoning,
             generation_prompt_text=generation_prompt_text,
             generation_prompt_persists=bool(generation_prompt_persists),
