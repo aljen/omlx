@@ -616,20 +616,21 @@ class TestOpenCodeIntegration:
         with patch.object(OpenCodeIntegration, "CONFIG_PATH", config_path):
             oc.configure(ctx(port=8000, api_key="test-key", model="qwen3.5"))
 
-        assert config_path.exists()
         config = json.loads(config_path.read_text())
-        assert (
-            config["provider"]["omlx"]["options"]["baseURL"]
-            == "http://127.0.0.1:8000/v1"
-        )
-        assert config["provider"]["omlx"]["npm"] == "@ai-sdk/openai-compatible"
-        assert config["provider"]["omlx"]["options"]["apiKey"] == "test-key"
-        assert config["provider"]["omlx"]["models"]["qwen3.5"]["name"] == "qwen3.5"
-        assert config["provider"]["omlx"]["models"]["qwen3.5"]["modalities"] == {
-            "input": ["text"],
-            "output": ["text"],
+        assert config == {
+            "providers": {
+                "omlx": {
+                    "name": "oMLX",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "settings": {
+                        "baseURL": "http://127.0.0.1:8000/v1",
+                        "apiKey": "test-key",
+                    },
+                    "discovery": {"format": "openrouter"},
+                }
+            },
+            "model": "omlx/qwen3.5",
         }
-        assert config["model"] == "omlx/qwen3.5"
 
     def test_configure_custom_host(self, tmp_path):
         oc = OpenCodeIntegration()
@@ -639,21 +640,26 @@ class TestOpenCodeIntegration:
 
         config = json.loads(config_path.read_text())
         assert (
-            config["provider"]["omlx"]["options"]["baseURL"]
+            config["providers"]["omlx"]["settings"]["baseURL"]
             == "http://10.0.0.5:9000/v1"
         )
 
-    def test_configure_preserves_existing(self, tmp_path):
+    def test_configure_replaces_legacy_omlx_provider(self, tmp_path):
         config_path = tmp_path / "opencode.json"
+        ollama = {
+            "npm": "@ai-sdk/openai-compatible",
+            "options": {"baseURL": "http://localhost:11434/v1"},
+        }
         existing = {
             "provider": {
-                "ollama": {
+                "ollama": ollama,
+                "omlx": {
                     "npm": "@ai-sdk/openai-compatible",
-                    "options": {
-                        "baseURL": "http://localhost:11434/v1",
-                    },
-                }
+                    "options": {"baseURL": "http://127.0.0.1:8000/v1"},
+                    "models": {"old-model": {"name": "old-model"}},
+                },
             },
+            "providers": {"acme": {"name": "Acme"}},
             "logLevel": "INFO",
         }
         config_path.write_text(json.dumps(existing))
@@ -663,19 +669,11 @@ class TestOpenCodeIntegration:
             oc.configure(ctx(port=9000, api_key="", model="llama"))
 
         config = json.loads(config_path.read_text())
-        # Existing provider preserved
-        assert "ollama" in config["provider"]
-        assert (
-            config["provider"]["ollama"]["options"]["baseURL"]
-            == "http://localhost:11434/v1"
-        )
-        # omlx provider added
-        assert "omlx" in config["provider"]
-        assert (
-            config["provider"]["omlx"]["options"]["baseURL"]
-            == "http://127.0.0.1:9000/v1"
-        )
-        # Other keys preserved
+        assert config["provider"] == {"ollama": ollama}
+        assert config["providers"]["acme"] == {"name": "Acme"}
+        assert config["providers"]["omlx"]["settings"] == {
+            "baseURL": "http://127.0.0.1:9000/v1"
+        }
         assert config["logLevel"] == "INFO"
 
     def test_configure_creates_backup(self, tmp_path):
@@ -702,79 +700,7 @@ class TestOpenCodeIntegration:
 
         # Should create new config despite invalid existing file
         config = json.loads(config_path.read_text())
-        assert "omlx" in config["provider"]
-
-    def test_configure_with_limits(self, tmp_path):
-        oc = OpenCodeIntegration()
-        config_path = tmp_path / "opencode" / "opencode.json"
-
-        with patch.object(OpenCodeIntegration, "CONFIG_PATH", config_path):
-            oc.configure(
-                ctx(
-                    port=8000,
-                    api_key="key",
-                    model="qwen3.5",
-                    context_window=32768,
-                    max_tokens=8192,
-                )
-            )
-
-        config = json.loads(config_path.read_text())
-        model_config = config["provider"]["omlx"]["models"]["qwen3.5"]
-        assert model_config["limit"]["context"] == 32768
-        assert model_config["limit"]["output"] == 8192
-
-    def test_configure_vlm_modalities(self, tmp_path):
-        oc = OpenCodeIntegration()
-        config_path = tmp_path / "opencode" / "opencode.json"
-
-        with patch.object(OpenCodeIntegration, "CONFIG_PATH", config_path):
-            oc.configure(
-                ctx(
-                    port=8000,
-                    api_key="key",
-                    model="qwen2.5-vl",
-                    model_type="vlm",
-                )
-            )
-
-        config = json.loads(config_path.read_text())
-        model_config = config["provider"]["omlx"]["models"]["qwen2.5-vl"]
-        assert model_config["attachment"] is True
-        assert model_config["modalities"] == {
-            "input": ["text", "image"],
-            "output": ["text"],
-        }
-
-    def test_configure_with_context_window_only(self, tmp_path):
-        oc = OpenCodeIntegration()
-        config_path = tmp_path / "opencode" / "opencode.json"
-
-        with patch.object(OpenCodeIntegration, "CONFIG_PATH", config_path):
-            oc.configure(
-                ctx(
-                    port=8000,
-                    api_key="key",
-                    model="qwen3.5",
-                    context_window=32768,
-                )
-            )
-
-        config = json.loads(config_path.read_text())
-        model_config = config["provider"]["omlx"]["models"]["qwen3.5"]
-        assert model_config["limit"]["context"] == 32768
-        assert model_config["limit"]["output"] == 32768
-
-    def test_configure_without_limits(self, tmp_path):
-        oc = OpenCodeIntegration()
-        config_path = tmp_path / "opencode" / "opencode.json"
-
-        with patch.object(OpenCodeIntegration, "CONFIG_PATH", config_path):
-            oc.configure(ctx(port=8000, api_key="key", model="qwen3.5"))
-
-        config = json.loads(config_path.read_text())
-        model_config = config["provider"]["omlx"]["models"]["qwen3.5"]
-        assert "limit" not in model_config
+        assert "omlx" in config["providers"]
 
     def test_launch_scrubs_python_env(self, tmp_path):
         oc = OpenCodeIntegration()
