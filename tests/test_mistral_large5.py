@@ -13,6 +13,8 @@ import pytest
 from jinja2 import Template
 from mlx.utils import tree_flatten
 from mlx_lm.generate import BatchGenerator
+from mlx_vlm.utils import prepare_inputs
+from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
@@ -57,7 +59,14 @@ from omlx.patches.mistral_large5.kernels import (
 )
 from omlx.patches.mistral_large5.model import Model
 from omlx.patches.mistral_large5.moe import SwitchClampedReLU2MLP, clamped_relu2
-from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE, load_tokenizer
+from omlx.patches.mistral_large5.processing import (
+    CHAT_TEMPLATE,
+    load_processor,
+    load_tokenizer,
+    tekken_tokenizer,
+    write_processor_configs,
+    write_tokenizer_files,
+)
 from omlx.patches.mistral_large5.vision import MistralLarge5PatchMerger
 from omlx.patches.moe_expert_offload import (
     apply_moe_expert_offload,
@@ -69,6 +78,7 @@ from omlx.patches.moe_offload_compat import moe_offload_compatibility
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
+from omlx.utils.image import compute_per_image_hashes
 from omlx.utils.model_loading import cast_bf16_params_to_fp16
 
 NEMOCHONK_PATTERN = (
@@ -1253,6 +1263,11 @@ def _write_release(path):
                 tensors[f"{stem}.weight_scale"] = scales
     mx.save_safetensors(str(path / "consolidated-00001-of-00001.safetensors"), tensors)
     (path / "params.json").write_text(json.dumps(_release_params()))
+    _write_tekken(path)
+    return tensors
+
+
+def _write_tekken(path):
     tekken = {
         "config": {
             "pattern": r"\s+|\S+",
@@ -1269,7 +1284,6 @@ def _write_release(path):
         ],
     }
     (path / "tekken.json").write_text(json.dumps(tekken))
-    return tensors
 
 
 def test_oq_builds_load_from_the_release_directory(
@@ -1468,6 +1482,59 @@ def test_vision_cache_encodes_only_images_it_has_not_seen(
     assert encoded == [(28, 56)]
     assert mx.array_equal(out, expected).item()
     assert mx.array_equal(stored, expected[4:6]).item()
+
+
+def test_cached_images_skip_the_processor_and_keep_its_tokens(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "model"
+    path.mkdir()
+    _write_tekken(path)
+    write_tokenizer_files(
+        tekken_tokenizer(path / "tekken.json"),
+        path,
+        {"text_config": {"max_position_embeddings": 4096}},
+    )
+    write_processor_configs(_tiny_config(with_vision=True), path)
+    processor = load_processor(path)
+    model = Model(_tiny_config(with_vision=True))
+    eng = VLMBatchedEngine.__new__(VLMBatchedEngine)
+    eng._vlm_model = model
+    eng._processor = processor
+    eng._model_name = "nemochonk"
+    eng._vision_cache = VisionFeatureSSDCache(cache_dir=None, max_memory_entries=8)
+    eng._vision_cache_enabled = True
+    images = [
+        Image.new("RGB", (64, 64), "red"),
+        Image.new("RGB", (30, 60), "blue"),
+        Image.new("RGB", (60, 20), "green"),
+    ]
+    prompt = "<s>[INST]look[IMG] and[/INST]ok</s>[INST][IMG][IMG] then[/INST]"
+    full = prepare_inputs(processor, images=images, prompts=[prompt])
+    sizes = full["image_sizes"].tolist()
+    features = model.encode_images(full["pixel_values"], full["image_sizes"])
+    hashes = compute_per_image_hashes(images)
+    for i in (0, 2):
+        eng._vision_cache.put(hashes[i], "nemochonk", features[i], grid=sizes[i])
+
+    processed = []
+
+    def counting_prepare(processor, images=None, **kwargs):
+        processed.append(len(images))
+        return prepare_inputs(processor, images=images, **kwargs)
+
+    monkeypatch.setattr("mlx_vlm.utils.prepare_inputs", counting_prepare)
+    out = eng._try_build_cached_vision_inputs(prompt, images)
+    stored_grid = eng._vision_cache.get_grid(hashes[1], "nemochonk")
+    eng._vision_cache.close()
+
+    assert processed == [1]
+    assert out["input_ids"].tolist() == full["input_ids"].tolist()
+    assert out["image_sizes"].tolist() == sizes
+    assert mx.array_equal(
+        out["cached_image_features"], mx.concatenate(features)
+    ).item()
+    assert stored_grid == sizes[1]
 
 
 def test_output_parser_normalizes_mistral5_think_tokens() -> None:
