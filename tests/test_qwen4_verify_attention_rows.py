@@ -413,7 +413,7 @@ def test_gathered_verify_keeps_causal_rows_after_rollback(shared_prefill, width)
 
 
 def _copy_quant_cache(cache):
-    copy = language.QSAQuantizedKVCache(group_size=cache.group_size, bits=cache.bits)
+    copy = type(cache)(group_size=cache.group_size, bits=cache.bits)
     copy.state = tuple(
         tuple(mx.array(p) for p in part) if isinstance(part, tuple) else mx.array(part)
         for part in cache.state
@@ -428,13 +428,17 @@ def _quant_state(cache):
     return copies
 
 
-@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("bits", [4, 8, "nvfp4"])
 @pytest.mark.parametrize("context", [700, 2062, 32770])
 def test_quantized_verify_rows_equal_serial_decode_steps(shared_prefill, bits, context):
     attn, bf16_cache = shared_prefill(context)
-    cache = bf16_cache.to_quantized(group_size=64, bits=bits)
+    cache = (
+        bf16_cache.to_quantized(mode="nvfp4")
+        if bits == "nvfp4"
+        else bf16_cache.to_quantized(group_size=64, bits=bits)
+    )
     reference = _copy_quant_cache(cache)
-    mx.random.seed(211 + bits)
+    mx.random.seed(211 + (bits if bits != "nvfp4" else 0))
     for _ in range(2):
         x = (mx.random.normal((1, 4, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
         assert _bit_equal(_verify(attn, cache, x), _serial(attn, reference, x))

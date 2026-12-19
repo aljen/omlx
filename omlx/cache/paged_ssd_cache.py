@@ -236,7 +236,12 @@ _PACKED_CACHE_TYPES = (
     "BatchTurboQuantKVCache",
     *_AFFINE_CACHE_TYPES,
 )
-_QSA_QUANTIZED_CACHE_TYPES = ("QSAQuantizedKVCache", "BatchQSAQuantizedKVCache")
+_QSA_QUANTIZED_CACHE_TYPES = (
+    "QSAQuantizedKVCache",
+    "BatchQSAQuantizedKVCache",
+    "QSANvfp4KVCache",
+    "BatchQSANvfp4KVCache",
+)
 
 
 def _validate_affine_meta(meta: Any, scheme: str | None = None) -> tuple[str, ...]:
@@ -287,6 +292,7 @@ def _canonicalize_layer_cache_types(
         "BatchAffine4KVCache": "Affine4KVCache",
         "BatchAffine8KVCache": "Affine8KVCache",
         "BatchQSAQuantizedKVCache": "QSAQuantizedKVCache",
+        "BatchQSANvfp4KVCache": "QSANvfp4KVCache",
     }
     return [
         wrapper_to_canonical.get(cache_type, cache_type)

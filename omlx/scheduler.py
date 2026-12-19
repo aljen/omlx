@@ -1580,6 +1580,7 @@ _KNOWN_SLICEABLE_CACHE_TYPES = frozenset(
         # index state must not be copied into every boundary snapshot.
         "QSAKVCache",
         "QSAQuantizedKVCache",
+        "QSANvfp4KVCache",
     }
 )
 
@@ -1601,8 +1602,25 @@ _QSA_KV_CACHE_TYPES = frozenset(
         "QSAQuantizedKVCache",
         "BatchQSAKVCache",
         "BatchQSAQuantizedKVCache",
+        "QSANvfp4KVCache",
+        "BatchQSANvfp4KVCache",
     }
 )
+
+# Uniform formats of Qwen4's QSA caches, as QSAKVCache.to_quantized takes them.
+_QSA_UNIFORM_SCHEMES = {
+    "affine4": {"group_size": 64, "bits": 4},
+    "affine8": {"group_size": 64, "bits": 8},
+    "nvfp4": {"group_size": 16, "bits": 4, "mode": "nvfp4"},
+}
+# The format Qwen4-35B-A3B was trained with: QSA layers only, every one of them.
+_QSA_ONLY_SCHEMES = frozenset({"nvfp4"})
+
+
+def _skips_last_kv_layer(skip_last: bool, kv_layers: int, scheme: str) -> bool:
+    """Whether the last full-attention layer stays unquantized: never for
+    NVFP4, which Qwen4 was trained with on every layer."""
+    return skip_last and kv_layers > 1 and scheme not in _QSA_ONLY_SCHEMES
 
 
 # The one snapshot source allowed off the block grid.
@@ -4558,12 +4576,16 @@ class Scheduler:
             return False
 
         scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
-        uniform_qsa = scheme in ("affine4", "affine8")
+        uniform_qsa = scheme in _QSA_UNIFORM_SCHEMES
 
         def _ok(c: Any) -> bool:
             class_name = type(c).__name__
             if uniform_qsa and class_name in _QSA_KV_CACHE_TYPES:
                 return True
+            if scheme in _QSA_ONLY_SCHEMES and isinstance(
+                c, (KVCache, _vlm_cache.KVCache)
+            ):
+                return False
             # Unlimited-OCR's DASH caches keep router state beside K/V and its
             # R-SWA cache overwrites a decode ring. A packed cache drops both.
             if getattr(c, "preserve_auxiliary_kv_state", False) or (
@@ -4630,25 +4652,28 @@ class Scheduler:
         from .turboquant_kv import quantized_cache_class
 
         scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
-        cache_class = quantized_cache_class(scheme)
+        cache_class = (
+            None if scheme in _QSA_ONLY_SCHEMES else quantized_cache_class(scheme)
+        )
 
         kv_indices = [
             i for i, c in enumerate(prompt_cache) if _is_turboquant_kv_family_cache(c)
         ]
-        skip_last = self._turboquant_skip_last and len(kv_indices) > 1
+        skip_last = _skips_last_kv_layer(
+            self._turboquant_skip_last, len(kv_indices), scheme
+        )
         last_kv_idx = kv_indices[-1] if skip_last else -1
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
-        qsa_bits = int(round(bits))
         for i, cache_obj in enumerate(prompt_cache):
-            if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
-                "affine4",
-                "affine8",
+            if (
+                type(cache_obj).__name__ == "QSAKVCache"
+                and scheme in _QSA_UNIFORM_SCHEMES
             ):
                 if i == last_kv_idx:
                     continue
-                prompt_cache[i] = cache_obj.to_quantized(group_size=64, bits=qsa_bits)
+                prompt_cache[i] = cache_obj.to_quantized(**_QSA_UNIFORM_SCHEMES[scheme])
                 converted += 1
             elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 if i == last_kv_idx:
@@ -4683,25 +4708,28 @@ class Scheduler:
         from .turboquant_kv import quantized_cache_class
 
         scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
-        cache_class = quantized_cache_class(scheme)
+        cache_class = (
+            None if scheme in _QSA_ONLY_SCHEMES else quantized_cache_class(scheme)
+        )
 
         kv_indices = [
             i for i, c in enumerate(prompt_cache) if _is_turboquant_kv_family_cache(c)
         ]
-        skip_last = self._turboquant_skip_last and len(kv_indices) > 1
+        skip_last = _skips_last_kv_layer(
+            self._turboquant_skip_last, len(kv_indices), scheme
+        )
         last_kv_idx = kv_indices[-1] if skip_last else -1
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
-        qsa_bits = int(round(bits))
         for i, cache_obj in enumerate(prompt_cache):
-            if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
-                "affine4",
-                "affine8",
+            if (
+                type(cache_obj).__name__ == "QSAKVCache"
+                and scheme in _QSA_UNIFORM_SCHEMES
             ):
                 if i == last_kv_idx:
                     continue
-                prompt_cache[i] = cache_obj.to_quantized(group_size=64, bits=qsa_bits)
+                prompt_cache[i] = cache_obj.to_quantized(**_QSA_UNIFORM_SCHEMES[scheme])
                 converted += 1
             elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 restored_prefix = getattr(cache_obj, _RESTORED_TQ_PREFIX_ATTR, None)
@@ -4843,7 +4871,8 @@ class Scheduler:
                 if callable(getattr(cache, "reserve_index_capacity", None))
             ]
             if not qsa_caches or any(
-                type(cache).__name__ not in ("QSAKVCache", "QSAQuantizedKVCache")
+                type(cache).__name__
+                not in ("QSAKVCache", "QSAQuantizedKVCache", "QSANvfp4KVCache")
                 for cache in qsa_caches
             ):
                 return False
@@ -4856,7 +4885,7 @@ class Scheduler:
         if (
             getattr(self, "_turboquant_kv_bits", None) is not None
             and getattr(self, "_turboquant_kv_scheme", "turboquant")
-            in ("affine4", "affine8")
+            in _QSA_UNIFORM_SCHEMES
             and self._turboquant_eligible(prompt_cache)
         ):
             with mx.stream(self._stream):
@@ -17793,19 +17822,19 @@ class Scheduler:
                 )
             ):
                 scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
-                affine_prefill = scheme in ("affine4", "affine8")
-                tq_dtype_size = (
-                    (
-                        ((head_dim * int(self._turboquant_kv_bits) + 31) // 32 * 4 + 4)
-                        / head_dim
+                affine_prefill = scheme in _QSA_UNIFORM_SCHEMES
+                if scheme in _QSA_ONLY_SCHEMES:
+                    tq_dtype_size = 0.5 + 1 / 16
+                elif affine_prefill:
+                    tq_dtype_size = (
+                        (head_dim * int(self._turboquant_kv_bits) + 31) // 32 * 4 + 4
+                    ) / head_dim
+                else:
+                    tq_dtype_size = float(self._turboquant_kv_bits) / 8.0 + (
+                        2.0 / head_dim
                     )
-                    if affine_prefill
-                    else float(self._turboquant_kv_bits) / 8.0 + (2.0 / head_dim)
-                )
-                if (
-                    self._turboquant_skip_last
-                    and not isinstance(actual_kv_cache_layers, bool)
-                    and actual_kv_cache_layers > 1
+                if not isinstance(actual_kv_cache_layers, bool) and _skips_last_kv_layer(
+                    self._turboquant_skip_last, actual_kv_cache_layers, scheme
                 ):
                     dtype_size = (
                         (actual_kv_cache_layers - 1) * tq_dtype_size + base_dtype_size
@@ -17817,10 +17846,10 @@ class Scheduler:
             qsa_kv_dtype_size = None
             if estimate_qwen4_exp_kv_bytes_per_token is not None:
                 qsa_kv_dtype_size = base_dtype_size
+                qsa_scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
                 if (
                     self._turboquant_kv_bits is not None
-                    and getattr(self, "_turboquant_kv_scheme", "turboquant")
-                    in ("affine4", "affine8")
+                    and qsa_scheme in _QSA_UNIFORM_SCHEMES
                     and cache_list_for_tq is not None
                     and any(_is_qsa_kv_cache(c) for c in cache_list_for_tq)
                     and self._turboquant_eligible(cache_list_for_tq)
@@ -17828,12 +17857,18 @@ class Scheduler:
                     and head_dim > 0
                 ):
                     qsa_bits = int(round(float(self._turboquant_kv_bits)))
-                    quant_dtype_size = (
-                        (head_dim * qsa_bits + 31) // 32 * 4
-                        + 2 * max(1, head_dim // 64) * base_dtype_size
-                    ) / head_dim
+                    if qsa_scheme in _QSA_ONLY_SCHEMES:
+                        # 4-bit codes and one byte of scale per 16 values.
+                        quant_dtype_size = 0.5 + 1 / 16
+                    else:
+                        quant_dtype_size = (
+                            (head_dim * qsa_bits + 31) // 32 * 4
+                            + 2 * max(1, head_dim // 64) * base_dtype_size
+                        ) / head_dim
                     qsa_count = sum(1 for c in cache_list_for_tq if _is_qsa_kv_cache(c))
-                    if self._turboquant_skip_last and qsa_count > 1:
+                    if _skips_last_kv_layer(
+                        self._turboquant_skip_last, qsa_count, qsa_scheme
+                    ):
                         qsa_kv_dtype_size = (
                             (qsa_count - 1) * quant_dtype_size + base_dtype_size
                         ) / qsa_count
@@ -18019,17 +18054,22 @@ class Scheduler:
         kv_indices = [
             i for i, c in enumerate(cache_list) if _is_turboquant_kv_family_cache(c)
         ]
-        skip_last = self._turboquant_skip_last and len(kv_indices) > 1
-        last_kv_idx = kv_indices[-1] if skip_last else -1
         scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
+        skip_last = _skips_last_kv_layer(
+            self._turboquant_skip_last, len(kv_indices), scheme
+        )
+        last_kv_idx = kv_indices[-1] if skip_last else -1
         packed_type = {
             "affine4": "Affine4KVCache",
             "affine8": "Affine8KVCache",
         }.get(scheme, "TurboQuantKVCache")
+        qsa_type = (
+            "QSANvfp4KVCache" if scheme in _QSA_ONLY_SCHEMES else "QSAQuantizedKVCache"
+        )
         for idx in kv_indices:
             if idx != last_kv_idx and idx < len(layer_cache_types):
                 if _is_qsa_kv_cache(cache_list[idx]):
-                    layer_cache_types[idx] = "QSAQuantizedKVCache"
+                    layer_cache_types[idx] = qsa_type
                 else:
                     layer_cache_types[idx] = packed_type
 

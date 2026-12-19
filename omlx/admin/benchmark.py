@@ -308,7 +308,7 @@ def _detect_experimental_features(model_settings: Any) -> list[str]:
             getattr(model_settings, "turboquant_kv_scheme", "turboquant")
             if spec.attr == "turboquant_kv_enabled"
             and getattr(model_settings, "turboquant_kv_scheme", "turboquant")
-            in ("affine4", "affine8")
+            in ("affine4", "affine8", "nvfp4")
             else spec.legacy
         )
         for spec in _FEATURE_FLAG_SPECS
@@ -345,6 +345,8 @@ def _derive_feature_flags(model_settings: Any) -> list[dict]:
             )
             if scheme in ("affine4", "affine8"):
                 key, label = f"{scheme}_kv", f"Affine{scheme[-1]} KV"
+            elif scheme == "nvfp4":
+                key, label = "nvfp4_kv", "NVFP4 KV"
         if spec.detail_attr:
             bits = _format_bits(getattr(model_settings, spec.detail_attr, None))
             if bits:

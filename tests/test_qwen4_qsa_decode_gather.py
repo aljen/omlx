@@ -2760,7 +2760,42 @@ def test_decode_pads_follow_the_rows_after_a_join(leaves):
         assert mx.allclose(got[row, -1], want[0, -1], atol=1e-4, rtol=1e-4).item(), row
 
 
-@pytest.mark.parametrize("bits", [8, 4])
+def test_nvfp4_kv_rounds_as_qwen4_was_trained():
+    """Values on an E2M1 midpoint take the even code and a block of tiny
+    values keeps the smallest E4M3 scale, as vLLM's reference stores Qwen4's
+    KV; mx.quantize rounds such midpoints up where 1 / scale is inexact."""
+    from mlx_vlm.models.qwen4_exp.cache import dequantize_kv, quantize_kv
+
+    scale = 15 / 128
+    ties = [6, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -2.5, -5.0] + [0] * 6
+    x = mx.array([[[t * scale for t in ties], [1e-4] * 16]], dtype=mx.bfloat16)
+    codes, scales = quantize_kv(x, 16, 4, "nvfp4")
+    out = dequantize_kv((codes, scales), 16, 4, mx.float32)
+    expected = [6, 0, 1, 1, 2, 2, 4, 4, -2, -4] + [0] * 6
+    assert out[0, 0].tolist() == [e * scale for e in expected]
+    assert scales[0, 1].item() == 1  # 2^-9
+
+    stock = mx.dequantize(
+        *mx.quantize(x, 16, 4, mode="nvfp4"), group_size=16, bits=4, mode="nvfp4"
+    )
+    assert stock[0, 0].tolist() != out[0, 0].tolist()
+
+
+def _quantized_qsa_cache(bits):
+    """An affine QSA cache of ``bits`` bits, or the NVFP4 one."""
+    if bits == "nvfp4":
+        return language.QSANvfp4KVCache()
+    return language.QSAQuantizedKVCache(group_size=64, bits=bits)
+
+
+def _quantize_kv(x, bits):
+    """``x`` packed as a quantized QSA cache stores it, and its (group, bits)."""
+    if bits == "nvfp4":
+        return tuple(mx.quantize(x, 16, 4, mode="nvfp4")), 16, 4
+    return tuple(mx.quantize(x, 64, bits)), 64, bits
+
+
+@pytest.mark.parametrize("bits", [8, 4, "nvfp4"])
 def test_qsa_quantized_gathered_prefill_decode_and_batch_parity(
     monkeypatch, bits
 ):
@@ -2784,7 +2819,7 @@ def test_qsa_quantized_gathered_prefill_decode_and_batch_parity(
     step1 = mx.random.normal((1, 1, 64)).astype(mx.bfloat16)
     tol = 0.01 if bits == 8 else 0.08
 
-    q_cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    q_cache = _quantized_qsa_cache(bits)
     fp_cache = language.QSAKVCache()
     q_prefill = attention(prefix, mask="causal", cache=q_cache)
     fp_prefill = attention(prefix, mask="causal", cache=fp_cache)
@@ -2800,7 +2835,7 @@ def test_qsa_quantized_gathered_prefill_decode_and_batch_parity(
     mx.eval(q_dec, fp_dec)
     assert mx.max(mx.abs((q_dec - fp_dec).astype(mx.float32))).item() < tol
 
-    q_cache2 = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    q_cache2 = _quantized_qsa_cache(bits)
     mx.eval(
         attention(
             mx.random.normal((1, 11, 64)).astype(mx.bfloat16),
@@ -2808,9 +2843,7 @@ def test_qsa_quantized_gathered_prefill_decode_and_batch_parity(
             cache=q_cache2,
         )
     )
-    batch_cache = language.QSAQuantizedKVCache.merge(
-        [q_cache.extract(0), q_cache2.extract(0)]
-    )
+    batch_cache = type(q_cache).merge([q_cache.extract(0), q_cache2.extract(0)])
     assert (
         qwen35_verify_attention.verify_attention(
             mx.zeros((2, 4, 2, 64), dtype=mx.bfloat16),
@@ -2837,7 +2870,7 @@ def test_qsa_quantized_gathered_prefill_decode_and_batch_parity(
         batch_cache.filter(mx.array([0]))
 
 
-@pytest.mark.parametrize("bits", [8, 4])
+@pytest.mark.parametrize("bits", [8, 4, "nvfp4"])
 def test_qwen4_qsa_quantized_native_sparse_gqa_parity(bits, monkeypatch):
     if not (
         attn_fast.is_native_available()
@@ -2845,11 +2878,13 @@ def test_qwen4_qsa_quantized_native_sparse_gqa_parity(bits, monkeypatch):
     ):
         pytest.skip("native sparse_gqa_attention extension not built")
 
-    mx.random.seed(123 + bits)
+    mx.random.seed(123 + (bits if bits != "nvfp4" else 1))
     queries = mx.random.normal((1, 16, 32, 256)).astype(mx.bfloat16)
     kv_shape = (1, 2, 2112, 256)
-    q_k = tuple(mx.quantize(mx.random.normal(kv_shape).astype(mx.bfloat16), 64, bits))
-    q_v = tuple(mx.quantize(mx.random.normal(kv_shape).astype(mx.bfloat16), 64, bits))
+    q_k, group_size, kv_bits = _quantize_kv(
+        mx.random.normal(kv_shape).astype(mx.bfloat16), bits
+    )
+    q_v, _, _ = _quantize_kv(mx.random.normal(kv_shape).astype(mx.bfloat16), bits)
     iq = mx.random.normal((1, 32, 4, 128)).astype(mx.bfloat16)
     ik = mx.random.normal((1, 2112, 128)).astype(mx.bfloat16)
     ipos = mx.arange(2112, dtype=mx.int32)[None]
@@ -2862,8 +2897,8 @@ def test_qwen4_qsa_quantized_native_sparse_gqa_parity(bits, monkeypatch):
         token_budget=2048,
         index_key_norm=lambda x: x,
         apply_index_rope=lambda x, pos: x,
-        kv_group_size=64,
-        kv_bits=bits,
+        kv_group_size=group_size,
+        kv_bits=kv_bits,
     )
     fn = qsa_fast.contiguous_causal_gathered_qsa
     native_out = fn(queries, q_k, q_v, iq, ik, ipos, **kw)
@@ -2894,11 +2929,11 @@ def _quantized_qsa_attention(budget, seed, mrope_section, **sizes):
     return attn, cfg.hidden_size
 
 
-@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("bits", [4, 8, "nvfp4"])
 def test_qwen4_quantized_batch_left_padded_decode_masks_padding(bits, monkeypatch):
     attn, hidden = _quantized_qsa_attention(
         2048,
-        601 + bits,
+        601 + (bits if bits != "nvfp4" else 0),
         [11, 11, 10],
         num_attention_heads=24,
         head_dim=256,
@@ -2906,17 +2941,17 @@ def test_qwen4_quantized_batch_left_padded_decode_masks_padding(bits, monkeypatc
     )
     rows = []
     for length in (1800, 400):
-        cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+        cache = _quantized_qsa_cache(bits)
         prompt = mx.random.normal((1, length, hidden)).astype(mx.bfloat16)
         mx.eval(attn(prompt, mask="causal", cache=cache))
         rows.append(cache)
     solo = rows[1].extract(0)
     monkeypatch.setattr(language, "_select_per_thread", lambda _: None)
-    batch = language.QSAQuantizedKVCache.merge(rows[:1])
-    batch.extend(language.QSAQuantizedKVCache.merge(rows[1:]))
+    batch = type(rows[0]).merge(rows[:1])
+    batch.extend(type(rows[0]).merge(rows[1:]))
     scheduler._eval_cache_layer(batch)
     assert not batch._omlx_row_local_kv
-    assert batch.bits == bits
+    assert batch.bits == rows[0].bits
     step = mx.random.normal((2, 1, hidden)).astype(mx.bfloat16)
     mask = language._create_qwen3_5_attention_mask(step, batch)
     assert mask == "left_padded_decode"
@@ -2929,23 +2964,27 @@ def test_qwen4_quantized_batch_left_padded_decode_masks_padding(bits, monkeypatc
 
 
 @pytest.mark.parametrize("length", [1, 3])
-@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("bits", [4, 8, "nvfp4"])
 def test_qwen4_quantized_batch_rows_past_the_budget_match_each_row_alone(
     bits, length
 ):
     """A quantized batch runs each row over its own tokens and bank, past the
     block budget too, as that row would run alone."""
     attn, hidden = _quantized_qsa_attention(
-        32, 801 + bits, [3, 3, 2], head_dim=64, indexer_head_dim=32
+        32,
+        801 + (bits if isinstance(bits, int) else 0),
+        [3, 3, 2],
+        head_dim=64,
+        indexer_head_dim=32,
     )
     rows = []
     for prefix in (160, 96):
-        cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+        cache = _quantized_qsa_cache(bits)
         prompt = mx.random.normal((1, prefix, hidden)).astype(mx.bfloat16)
         mx.eval(attn(prompt, mask="causal", cache=cache))
         rows.append(cache)
     solos = [row.extract(0) for row in rows]
-    batch = language.QSAQuantizedKVCache.merge(rows)
+    batch = type(rows[0]).merge(rows)
     step = mx.random.normal((2, length, hidden)).astype(mx.bfloat16)
     mask = language._create_qwen3_5_attention_mask(step, batch)
     out = attn(step, mask=mask, cache=batch, target_verify=length > 1)
@@ -2959,20 +2998,20 @@ def test_qwen4_quantized_batch_rows_past_the_budget_match_each_row_alone(
         assert rel_err.item() < 1e-2, row
 
 
-@pytest.mark.parametrize("bits", [None, 4, 8])
+@pytest.mark.parametrize("bits", [None, 4, 8, "nvfp4"])
 def test_qwen4_mrope_prefill_uses_gathered_path_and_matches_reference(bits):
     attn, hidden = _quantized_qsa_attention(
-        32, 701 + (bits or 0), [3, 3, 2], head_dim=64, indexer_head_dim=32
+        32,
+        701 + (bits if isinstance(bits, int) else 0),
+        [3, 3, 2],
+        head_dim=64,
+        indexer_head_dim=32,
     )
     prefix_len, query_len = 64, 32
     prefix_pos = mx.broadcast_to(
         mx.arange(prefix_len, dtype=mx.int32)[None, None, :], (3, 1, prefix_len)
     )
-    q_cache = (
-        language.QSAKVCache()
-        if bits is None
-        else language.QSAQuantizedKVCache(group_size=64, bits=bits)
-    )
+    q_cache = language.QSAKVCache() if bits is None else _quantized_qsa_cache(bits)
     attn(
         mx.random.normal((1, prefix_len, hidden)).astype(mx.bfloat16),
         mask="causal",
@@ -3294,3 +3333,31 @@ def test_qsa_generation_batch_filter_to_singleton_unwraps_and_matches(
         )
         assert mx.array_equal(got, want).item()
     assert survivor.offset == reference.offset == 84
+
+
+def test_qwen4_nvfp4_batch_verify_within_the_budget_matches_each_row_alone():
+    """A batched MTP verify window over short NVFP4 rows takes the stock
+    verifier, whose quantized SDPA multiplies affine codes only."""
+    from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
+
+    apply_turboquant_attention_patch()
+    attn, hidden = _quantized_qsa_attention(
+        2048, 811, [3, 3, 2], head_dim=64, indexer_head_dim=32
+    )
+    rows = []
+    for prefix in (100, 60):
+        cache = _quantized_qsa_cache("nvfp4")
+        prompt = mx.random.normal((1, prefix, hidden)).astype(mx.bfloat16)
+        mx.eval(attn(prompt, mask="causal", cache=cache))
+        rows.append(cache)
+    solos = [row.extract(0) for row in rows]
+    batch = type(rows[0]).merge(rows)
+    step = mx.random.normal((2, 3, hidden)).astype(mx.bfloat16)
+    mask = language._create_qwen3_5_attention_mask(step, batch)
+    out = attn(step, mask=mask, cache=batch, target_verify=True)
+    for row, solo in enumerate(solos):
+        ref = attn(step[row : row + 1], mask="causal", cache=solo, target_verify=True)
+        mx.eval(out, ref)
+        diff = (out[row : row + 1] - ref).astype(mx.float32)
+        rel_err = mx.linalg.norm(diff) / mx.linalg.norm(ref.astype(mx.float32))
+        assert rel_err.item() < 1e-2, row

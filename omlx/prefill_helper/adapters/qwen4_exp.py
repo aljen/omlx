@@ -235,6 +235,7 @@ def _cache_state(i: int, item: Any, since: int | None) -> Arrays:
                 *(p[..., start : item.offset, :] for p in kv),
                 group_size=item.group_size,
                 bits=item.bits,
+                mode=item.mode,
             )
             if isinstance(kv, tuple)
             else kv[..., start : item.offset, :]
