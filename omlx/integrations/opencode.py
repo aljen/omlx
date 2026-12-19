@@ -29,43 +29,25 @@ class OpenCodeIntegration(Integration):
             f"launch opencode --model {ctx.model or 'select-a-model'}"
         )
 
-    @staticmethod
-    def _modalities_for_model(model_type: str | None) -> dict[str, list[str]]:
-        """Build OpenCode modality metadata for the selected oMLX model."""
-        input_modalities = ["text"]
-        if model_type == "vlm":
-            input_modalities.append("image")
-        return {
-            "input": input_modalities,
-            "output": ["text"],
-        }
-
     def configure(self, ctx: IntegrationContext) -> None:
         def updater(config: dict) -> None:
-            config.setdefault("provider", {})
-            provider_config = {
-                "npm": "@ai-sdk/openai-compatible",
-                "name": "oMLX",
-                "options": {
-                    "baseURL": ctx.openai_base_url,
-                },
-            }
+            # OpenCode 2.6+ reads the models, limits and efforts from
+            # /v1/models, so the provider lists no models of its own.
+            settings = {"baseURL": ctx.openai_base_url}
             if ctx.api_key:
-                provider_config["options"]["apiKey"] = ctx.api_key
-            if ctx.model:
-                model_entry: dict = {
-                    "name": ctx.model,
-                    "modalities": self._modalities_for_model(ctx.model_type),
-                }
-                if ctx.supports_images:
-                    model_entry["attachment"] = True
-                if ctx.context_window:
-                    model_entry["limit"] = {
-                        "context": ctx.context_window,
-                        "output": ctx.max_tokens or ctx.context_window,
-                    }
-                provider_config["models"] = {ctx.model: model_entry}
-            config["provider"]["omlx"] = provider_config
+                settings["apiKey"] = ctx.api_key
+            config.setdefault("providers", {})["omlx"] = {
+                "name": "oMLX",
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": settings,
+                "discovery": {"format": "openrouter"},
+            }
+
+            legacy = config.get("provider")
+            if isinstance(legacy, dict):
+                legacy.pop("omlx", None)
+                if not legacy:
+                    del config["provider"]
 
             # Set as default model
             if ctx.model:
