@@ -1422,6 +1422,30 @@ class TestProcessChatMessages:
         assert formatted[4]["content"].endswith("Second recording")
 
     @patch("omlx.engine.vlm.extract_images_from_messages")
+    def test_preparation_is_visible_until_inputs_are_ready(self, mock_extract):
+        messages = [{"role": "user", "content": "Describe"}]
+        mock_extract.return_value = (messages, [object(), object()], [])
+        engine = _make_loaded_engine()
+        engine._apply_ocr_prompt = lambda values: values
+        during = []
+
+        def prepare(*args, **kwargs):
+            during.append(engine.get_activity_snapshot())
+            return [1], None, None, None, 0, []
+
+        engine._prepare_vision_inputs = prepare
+        engine._process_chat_messages(messages, tools=None, kwargs={})
+
+        (activity,) = during[0]["activities"]
+        assert during[0]["active_requests"] == 1
+        assert activity["detail"] == "Preparing input"
+        assert activity["image_count"] == 2
+        assert engine.get_activity_snapshot() == {
+            "active_requests": 0,
+            "activities": [],
+        }
+
+    @patch("omlx.engine.vlm.extract_images_from_messages")
     def test_text_only_uses_vlm_prepare_path(self, mock_extract):
         """Text-only turns on a VLM model still use _prepare_vision_inputs()."""
         text_msgs = [{"role": "user", "content": "Hello"}]

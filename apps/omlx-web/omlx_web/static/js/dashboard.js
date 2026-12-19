@@ -5518,6 +5518,7 @@
                 const parts = [];
                 if (activity.input_count != null) parts.push(activity.input_count + ' inputs');
                 if (activity.document_count != null) parts.push(activity.document_count + ' docs');
+                if (activity.image_count != null) parts.push(activity.image_count + ' images');
                 if (activity.token_count != null) parts.push(this.formatTokenCount(activity.token_count) + ' tok');
                 if (activity.text_length != null) parts.push(activity.text_length + ' chars');
                 if (activity.chunk_count != null) parts.push(activity.chunk_count + ' chunks');

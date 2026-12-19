@@ -108,6 +108,7 @@ from ..utils.video import (
     write_video_data_uri,
 )
 from .base import (
+    ActivityTrackingMixin,
     BaseEngine,
     GenerationOutput,
     _clear_teardown_references,
@@ -1911,7 +1912,7 @@ def _escape_literal_media_tokens(value: Any, pattern: re.Pattern[str]) -> Any:
     return value
 
 
-class VLMBatchedEngine(BaseEngine):
+class VLMBatchedEngine(ActivityTrackingMixin, BaseEngine):
     """
     VLM engine with continuous batching, tiered KV cache, and boundary snapshots.
 
@@ -1930,6 +1931,7 @@ class VLMBatchedEngine(BaseEngine):
         model_settings: Any | None = None,
         prefill_eviction_callback: Any | None = None,
     ):
+        super().__init__()
         self._model_name = model_name
         self._trust_remote_code = trust_remote_code
         self._scheduler_config = scheduler_config
@@ -6175,6 +6177,12 @@ class VLMBatchedEngine(BaseEngine):
         else:
             vlm_messages = text_messages
         template_tools = convert_tools_for_template(tools) if tools else None
+        # The scheduler only sees the request once its inputs are ready.
+        activity_id = self._begin_activity(
+            "preparing input",
+            detail="Preparing input",
+            metadata={"image_count": len(images)} if images else None,
+        )
         # mlx-vlm samples frames from a file, so inline clips are written to
         # temporary files that live only until preprocessing is done.
         video_files: list[tuple[Path, str]] = []
@@ -6212,6 +6220,7 @@ class VLMBatchedEngine(BaseEngine):
                 **video_kwargs,
             )
         finally:
+            self._end_activity(activity_id)
             for path, _ in video_files:
                 path.unlink(missing_ok=True)
 
