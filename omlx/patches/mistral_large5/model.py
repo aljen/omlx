@@ -64,6 +64,42 @@ class Model(nn.Module):
             outputs.append(emb_b)
         return mx.stack(outputs, axis=0)
 
+    def image_feature_rows(self, image_sizes: Any) -> list[int]:
+        """Number of projected feature rows (``[IMG]`` tokens) of each image."""
+        assert self.multi_modal_projector is not None
+        m = self.config.spatial_merge_size
+        grids = self.multi_modal_projector.patch_merger.grid_sizes(image_sizes)
+        return [(h // m) * (w // m) for h, w in grids]
+
+    def encode_images(
+        self, pixel_values: mx.array | list[Any], image_sizes: Any = None
+    ) -> list[mx.array]:
+        """Projected features of each image, each image encoded on its own.
+
+        Pixtral attends only within an image, so an image's features do not
+        depend on the other images and the cost stays linear in their number.
+        """
+        assert self.vision_tower is not None and self.multi_modal_projector is not None
+        if not isinstance(pixel_values, list):
+            if pixel_values.ndim == 3:
+                pixel_values = pixel_values[None, ...]
+            pixel_values = [pixel_values[i] for i in range(pixel_values.shape[0])]
+        images = [mx.array(pv).reshape(-1, *pv.shape[-3:])[0] for pv in pixel_values]
+        if image_sizes is None:
+            image_sizes = [pv.shape[-2:] for pv in images]
+        patch = self.multi_modal_projector.patch_merger.patch_size
+        grids = self.multi_modal_projector.patch_merger.grid_sizes(image_sizes)
+
+        features = []
+        for pv, (rows, cols) in zip(images, grids, strict=True):
+            size = [(rows * patch, cols * patch)]
+            # The processor pads each image to the largest in the request.
+            pv = pv[None, :, : rows * patch, : cols * patch]
+            hidden, _ = self.vision_tower(pv.transpose(0, 2, 3, 1), image_sizes=size)
+            features.append(self.multi_modal_projector(hidden.squeeze(0), size))
+            mx.eval(features[-1])
+        return features
+
     def get_input_embeddings(
         self,
         input_ids: mx.array | None = None,
@@ -75,24 +111,11 @@ class Model(nn.Module):
         if pixel_values is None or self.vision_tower is None or self.multi_modal_projector is None:
             return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
 
-        image_sizes = kwargs.get("image_sizes")
-        cached = kwargs.get("cached_image_features")
-        if cached is not None:
-            image_features = cached
-        else:
-            if not isinstance(pixel_values, list) and pixel_values.ndim == 3:
-                pixel_values = pixel_values[None, ...]
-            feats_list: list[mx.array] = []
-            for pv, size in zip(pixel_values, image_sizes, strict=True):
-                pv_arr = mx.array(pv)
-                if pv_arr.ndim == 3:
-                    pv_arr = pv_arr[None, ...]
-                selected, _ = self.vision_tower(
-                    pv_arr.transpose(0, 2, 3, 1), image_sizes=[size]
-                )
-                feats_list.append(self.multi_modal_projector(selected, [size]))
-                mx.eval(feats_list[-1])
-            image_features = mx.concatenate(feats_list, axis=0)
+        image_features = kwargs.get("cached_image_features")
+        if image_features is None:
+            image_features = mx.concatenate(
+                self.encode_images(pixel_values, kwargs.get("image_sizes")), axis=0
+            )
 
         merged = self._merge_image_features(
             self.config.image_token_index,
