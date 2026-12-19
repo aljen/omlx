@@ -46,6 +46,8 @@ class CacheType(Enum):
     QWEN4_QSA_QUANTIZED_KVCACHE = "QSAQuantizedKVCache"
     QWEN4_BATCH_QSA_KVCACHE = "BatchQSAKVCache"
     QWEN4_BATCH_QSA_QUANTIZED_KVCACHE = "BatchQSAQuantizedKVCache"
+    QWEN4_QSA_NVFP4_KVCACHE = "QSANvfp4KVCache"
+    QWEN4_BATCH_QSA_NVFP4_KVCACHE = "BatchQSANvfp4KVCache"
 
 
 @dataclass
@@ -2193,6 +2195,170 @@ class Qwen4BatchQSAQuantizedKVCacheHandler(Qwen4BatchQSAKVCacheHandler):
             (
                 None if k_w is None else (k_w, k_s, k_b),
                 None if v_w is None else (v_w, v_s, v_b),
+                offset,
+                left_padding_arg,
+            ),
+            index_keys,
+            _deserialize_qsa_positions(position_ids),
+        )
+        return cache
+
+
+def _validate_nvfp4_kv(k_w: Any, k_s: Any, v_w: Any, v_s: Any) -> None:
+    shapes = tuple(getattr(t, "shape", None) for t in (k_w, k_s, v_w, v_s))
+    if any(shape is None or len(shape) != 4 for shape in shapes):
+        raise ValueError(f"Serialized NVFP4 QSA KV tensors must be 4-D, got {shapes}")
+    if HAS_MLX and (
+        k_w.dtype != mx.uint32
+        or v_w.dtype != mx.uint32
+        or k_s.dtype != mx.uint8
+        or v_s.dtype != mx.uint8
+    ):
+        raise ValueError(
+            "Serialized NVFP4 QSA KV must be uint32 codes and uint8 scales, got "
+            f"{k_w.dtype}, {k_s.dtype}, {v_w.dtype}, {v_s.dtype}"
+        )
+    if len({shape[:3] for shape in shapes}) != 1:
+        raise ValueError(f"Mismatched NVFP4 QSA KV dimensions: {shapes}")
+    # Eight 4-bit codes a word, one scale a block of 16 values.
+    if shapes[0][3] != 2 * shapes[1][3] or shapes[2][3] != 2 * shapes[3][3]:
+        raise ValueError(f"NVFP4 QSA KV codes disagree with their scales: {shapes}")
+
+
+class Qwen4QSANvfp4KVCacheHandler(Qwen4QSAQuantizedKVCacheHandler):
+    """Store Qwen4 NVFP4 QSA caches as code and scale blocks (no biases)."""
+
+    @property
+    def cache_type(self) -> CacheType:
+        return CacheType.QWEN4_QSA_NVFP4_KVCACHE
+
+    def get_state_axis_info(self) -> tuple[CacheStateAxisInfo, ...]:
+        return (
+            CacheStateAxisInfo("keys_packed", 2, True),
+            CacheStateAxisInfo("keys_scales", 2, True),
+            CacheStateAxisInfo("values_packed", 2, True),
+            CacheStateAxisInfo("values_scales", 2, True),
+            CacheStateAxisInfo("index_keys", 1, True),
+            CacheStateAxisInfo("index_position_ids", 2, True),
+        )
+
+    @classmethod
+    def _validate_serialized_state(
+        cls,
+        elements: tuple[Any, ...],
+        *,
+        group_size: int | None = None,
+        bits: int | None = None,
+    ) -> int:
+        if len(elements) != 6:
+            raise ValueError(
+                "Serialized NVFP4 QSA cache state requires codes and scales of "
+                "K and V, index keys, and index positions"
+            )
+        k_w, k_s, v_w, v_s, index_keys, position_ids = elements
+        length = Qwen4QSAKVCacheHandler._validate_serialized_state(
+            (k_w, v_w, index_keys, position_ids)
+        )
+        if length:
+            _validate_nvfp4_kv(k_w, k_s, v_w, v_s)
+        return length
+
+    def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
+        keys, values, index_keys, position_ids = cache_obj.state
+        elements = (
+            *(keys or (None,) * 2),
+            *(values or (None,) * 2),
+            index_keys,
+            _serialize_qsa_positions(position_ids),
+        )
+        self._validate_serialized_state(elements)
+        return elements
+
+    def deserialize_state(
+        self,
+        elements: tuple[Any, ...],
+        meta_state: Any | None = None,
+    ) -> Any:
+        elements = tuple(elements)
+        self._validate_serialized_state(elements)
+        try:
+            from ..patches.mlx_vlm_qwen4_exp_compat import (
+                apply_mlx_vlm_qwen4_exp_compat_patch,
+            )
+
+            apply_mlx_vlm_qwen4_exp_compat_patch()
+            from mlx_vlm.models.qwen4_exp.language import QSANvfp4KVCache
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Qwen4 QSANvfp4KVCache unavailable: %s", exc)
+            return None
+
+        k_w, k_s, v_w, v_s, index_keys, position_ids = elements
+        cache = QSANvfp4KVCache()
+        cache.state = (
+            None if k_w is None else (k_w, k_s),
+            None if v_w is None else (v_w, v_s),
+            index_keys,
+            _deserialize_qsa_positions(position_ids),
+        )
+        return cache
+
+
+class Qwen4BatchQSANvfp4KVCacheHandler(Qwen4BatchQSAQuantizedKVCacheHandler):
+    """Full-state handler for batched Qwen4 NVFP4 QSA caches."""
+
+    @property
+    def cache_type(self) -> CacheType:
+        return CacheType.QWEN4_BATCH_QSA_NVFP4_KVCACHE
+
+    def get_state_axis_info(self) -> tuple[CacheStateAxisInfo, ...]:
+        return (
+            CacheStateAxisInfo("keys_packed", 2, False),
+            CacheStateAxisInfo("keys_scales", 2, False),
+            CacheStateAxisInfo("values_packed", 2, False),
+            CacheStateAxisInfo("values_scales", 2, False),
+            CacheStateAxisInfo("offset", None, False),
+            CacheStateAxisInfo("left_padding", None, False),
+            CacheStateAxisInfo("index_keys", 1, False),
+            CacheStateAxisInfo("index_position_ids", 2, False),
+        )
+
+    def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
+        kv_state, index_keys, position_ids = cache_obj.state
+        keys, values, offset, left_padding = kv_state
+        return (
+            *(keys or (None,) * 2),
+            *(values or (None,) * 2),
+            offset,
+            left_padding,
+            index_keys,
+            _serialize_qsa_positions(position_ids),
+        )
+
+    def deserialize_state(
+        self,
+        elements: tuple[Any, ...],
+        meta_state: Any | None = None,
+    ) -> Any:
+        k_w, k_s, v_w, v_s, offset, left_padding, index_keys, position_ids = elements
+        if any(part is not None for part in (k_w, k_s, v_w, v_s)):
+            _validate_nvfp4_kv(k_w, k_s, v_w, v_s)
+        try:
+            from ..patches.mlx_vlm_qwen4_exp_compat import (
+                apply_mlx_vlm_qwen4_exp_compat_patch,
+            )
+
+            apply_mlx_vlm_qwen4_exp_compat_patch()
+            from mlx_vlm.models.qwen4_exp.language import BatchQSANvfp4KVCache
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Qwen4 BatchQSANvfp4KVCache unavailable: %s", exc)
+            return None
+
+        left_padding_arg = left_padding if left_padding is not None else [0]
+        cache = BatchQSANvfp4KVCache(left_padding_arg)
+        cache.state = (
+            (
+                None if k_w is None else (k_w, k_s),
+                None if v_w is None else (v_w, v_s),
                 offset,
                 left_padding_arg,
             ),

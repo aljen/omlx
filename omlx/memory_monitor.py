@@ -2042,6 +2042,8 @@ _FULL_KV_CACHE_CLASS_NAMES = frozenset(
         "QSAQuantizedKVCache",
         "BatchQSAKVCache",
         "BatchQSAQuantizedKVCache",
+        "QSANvfp4KVCache",
+        "BatchQSANvfp4KVCache",
     }
 )
 

@@ -3728,7 +3728,7 @@
                     turboquant_kv_scheme: ms.turboquant_kv_scheme,
                     // Affine formats have fixed widths, also while compression is off.
                     turboquant_kv_bits: ms.turboquant_kv_scheme === 'affine8' ? 8
-                        : ms.turboquant_kv_scheme === 'affine4' ? 4
+                        : ['affine4', 'nvfp4'].includes(ms.turboquant_kv_scheme) ? 4
                         : ms.turboquant_kv_enabled ? (parseFloat(ms.turboquant_kv_bits) || 4)
                         : 4,
                     moe_expert_offload_enabled: !isDiffusion && this.selectedModel?.moe_expert_offload_supported === true && !!ms.moe_expert_offload_enabled,

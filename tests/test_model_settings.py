@@ -276,7 +276,7 @@ class TestModelSettings:
 
     @pytest.mark.parametrize(
         "scheme,bits",
-        [("unknown", 4), ("affine4", 8), ("affine8", 4)],
+        [("unknown", 4), ("affine4", 8), ("affine8", 4), ("nvfp4", 8)],
     )
     def test_invalid_kv_compression_rejected(self, scheme, bits):
         with pytest.raises(ValueError, match="turboquant_kv_"):
@@ -287,7 +287,8 @@ class TestModelSettings:
             )
 
     @pytest.mark.parametrize(
-        "scheme,bits", [("turboquant", 4), ("affine4", 4), ("affine8", 8)]
+        "scheme,bits",
+        [("turboquant", 4), ("affine4", 4), ("affine8", 8), ("nvfp4", 4)],
     )
     def test_kv_compression_save_load(self, tmp_path, scheme, bits):
         manager = ModelSettingsManager(tmp_path)

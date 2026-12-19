@@ -296,9 +296,13 @@ def test_portable_qsa_flattened_gemm_is_exactly_the_broadcast_reference(dtype):
     assert mx.array_equal(actual, expected).item()
 
 
-@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("bits", [4, 8, "nvfp4"])
 def test_mtp_prefix_snapshot_detaches_quantized_qsa_rows(bits):
-    cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    cache = (
+        language.QSANvfp4KVCache()
+        if bits == "nvfp4"
+        else language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    )
     raw = (
         mx.sin(mx.arange(8194 * 64, dtype=mx.float32))
         .reshape(1, 8194, 64)
@@ -321,10 +325,10 @@ def test_mtp_prefix_snapshot_detaches_quantized_qsa_rows(bits):
     )
     length = 8191
     (snapshot,) = prompt_priming._cache_at_offset([cache], length)
-    assert type(snapshot) is language.QSAQuantizedKVCache
+    assert type(snapshot) is type(cache)
     assert (snapshot.group_size, snapshot.bits, snapshot.offset) == (
-        64,
-        bits,
+        cache.group_size,
+        cache.bits,
         length,
     )
     compact_pooled = snapshot.pooled_indexer_keys(

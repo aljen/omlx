@@ -205,6 +205,73 @@ class ConcatenateKVCache(_BaseCache):
         return self.keys.nbytes + self.values.nbytes
 
 
+# NVFP4: 16-value blocks of E2M1 codes with one E4M3 scale and no bias, the
+# KV format Qwen4-35B-A3B was trained with. mx.quantize stores it as
+# (codes, scales), against affine's (codes, scales, biases).
+NVFP4_MODE = "nvfp4"
+NVFP4_GROUP_SIZE = 16
+NVFP4_BITS = 4
+
+
+# Midpoints between consecutive E2M1 magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6.
+_NVFP4_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+
+
+def _quantize_nvfp4(x):
+    """NVFP4 codes and E4M3 scales in mx.quantize's layout, rounded as vLLM's
+    reference stores Qwen4's KV: the scale is amax / 6 rounded to E4M3 (at
+    least 2^-9), and a value on a midpoint takes the even code. mx.quantize
+    rounds those ties up and stores scale 0 for an all-small block."""
+    blocks = x.reshape(*x.shape[:-1], x.shape[-1] // NVFP4_GROUP_SIZE, NVFP4_GROUP_SIZE)
+    magnitude = mx.abs(blocks.astype(mx.float32))
+    target = mx.clip(
+        mx.max(magnitude, axis=-1, keepdims=True) * mx.array(1 / 6, mx.float32),
+        2.0**-9,
+        448.0,
+    )
+    # E4M3 keeps 3 mantissa bits from its smallest normal exponent, -6, up.
+    exponent = mx.maximum(target.view(mx.uint32) >> 23, 127 - 6) - 3
+    quantum = (exponent << 23).view(mx.float32)
+    scale = mx.round(target * ((254 - exponent) << 23).view(mx.float32)) * quantum
+    code = sum(
+        (magnitude >= midpoint * scale if i % 2 else magnitude > midpoint * scale)
+        .astype(mx.uint32)
+        for i, midpoint in enumerate(_NVFP4_MIDPOINTS)
+    )
+    code = mx.where((blocks < 0) & (code > 0), code | 8, code)
+    words = code.reshape(*x.shape[:-1], x.shape[-1] // 8, 8)
+    packed = mx.sum(words << (4 * mx.arange(8, dtype=mx.uint32)), axis=-1)
+    return packed.astype(mx.uint32), mx.to_fp8(scale[..., 0])
+
+
+def quantize_kv(x, group_size, bits, mode):
+    """Pack K or V rows as a quantized cache stores them."""
+    if mode == NVFP4_MODE:
+        return _quantize_nvfp4(x)
+    return mx.quantize(x, group_size=group_size, bits=bits, mode=mode)
+
+
+def dequantize_kv(parts, group_size, bits, dtype=None):
+    """Dequantize one packed K or V tuple, affine or NVFP4 by its arity."""
+    mode = NVFP4_MODE if len(parts) == 2 else "affine"
+    if dtype is None:
+        return mx.dequantize(*parts, group_size=group_size, bits=bits, mode=mode)
+    return mx.dequantize(
+        *parts, group_size=group_size, bits=bits, mode=mode, dtype=dtype
+    )
+
+
+def _init_quantized(shape, dim, group_size, bits, mode, dtype):
+    codes = mx.zeros((*shape, dim * bits // 32), dtype=mx.uint32)
+    if mode == NVFP4_MODE:
+        return codes, mx.zeros((*shape, dim // group_size), dtype=mx.uint8)
+    return (
+        codes,
+        mx.zeros((*shape, dim // group_size), dtype=dtype),
+        mx.zeros((*shape, dim // group_size), dtype=dtype),
+    )
+
+
 def _dequantize_uniform(keys_tuple, values_tuple, length, group_size, bits):
     """Dequantize uniform-quantized K/V tuples to raw float arrays.
 
@@ -213,19 +280,15 @@ def _dequantize_uniform(keys_tuple, values_tuple, length, group_size, bits):
     """
     if keys_tuple is None or values_tuple is None or length == 0:
         return None, None
-    keys = mx.dequantize(
-        mx.contiguous(keys_tuple[0][..., :length, :]),
-        mx.contiguous(keys_tuple[1][..., :length, :]),
-        mx.contiguous(keys_tuple[2][..., :length, :]),
-        group_size=group_size,
-        bits=bits,
+    keys = dequantize_kv(
+        tuple(mx.contiguous(p[..., :length, :]) for p in keys_tuple),
+        group_size,
+        bits,
     )
-    values = mx.dequantize(
-        mx.contiguous(values_tuple[0][..., :length, :]),
-        mx.contiguous(values_tuple[1][..., :length, :]),
-        mx.contiguous(values_tuple[2][..., :length, :]),
-        group_size=group_size,
-        bits=bits,
+    values = dequantize_kv(
+        tuple(mx.contiguous(p[..., :length, :]) for p in values_tuple),
+        group_size,
+        bits,
     )
     return keys, values
 
@@ -233,6 +296,7 @@ def _dequantize_uniform(keys_tuple, values_tuple, length, group_size, bits):
 class QuantizedKVCache(_BaseCache):
     step = 256
     geometric_growth = False
+    mode = "affine"
 
     def __init__(self, group_size: int = 64, bits: int = 8):
         self.keys = None
@@ -248,7 +312,6 @@ class QuantizedKVCache(_BaseCache):
         prev = self.offset
 
         if self.keys is None or (prev + num_steps) > self.keys[0].shape[-2]:
-            el_per_int = 8 * mx.uint32.size // self.bits
             if self.geometric_growth:
                 old_capacity = 0 if self.keys is None else self.keys[0].shape[-2]
                 needed = prev + num_steps
@@ -261,10 +324,8 @@ class QuantizedKVCache(_BaseCache):
                 shape = (B, n_kv_heads, new_steps)
 
             def init_quant(dim):
-                return (
-                    mx.zeros((*shape, dim // el_per_int), dtype=mx.uint32),
-                    mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
-                    mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
+                return _init_quantized(
+                    shape, dim, self.group_size, self.bits, self.mode, keys.dtype
                 )
 
             def expand_quant(x):
@@ -291,8 +352,8 @@ class QuantizedKVCache(_BaseCache):
 
         self.offset += num_steps
 
-        keys = mx.quantize(keys, group_size=self.group_size, bits=self.bits)
-        values = mx.quantize(values, group_size=self.group_size, bits=self.bits)
+        keys = quantize_kv(keys, self.group_size, self.bits, self.mode)
+        values = quantize_kv(values, self.group_size, self.bits, self.mode)
         for i in range(len(self.keys)):
             self.keys[i][..., prev : self.offset, :] = keys[i]
             self.values[i][..., prev : self.offset, :] = values[i]
@@ -1821,8 +1882,10 @@ class BatchQuantizedKVCache(_BaseCache):
         left_padding: List[int],
         group_size: int = 64,
         bits: int = 8,
+        mode: str = "affine",
     ):
-        self.keys = None  # tuple (packed, scales, biases) or None
+        self.mode = mode
+        self.keys = None  # tuple (packed, scales[, biases]) or None
         self.values = None
         self.left_padding = mx.array(left_padding)
         self.offset = mx.array([-lp for lp in left_padding])
@@ -1876,17 +1939,14 @@ class BatchQuantizedKVCache(_BaseCache):
         B, n_kv_heads, num_steps, k_head_dim = keys.shape
         v_head_dim = values.shape[-1]
         prev = self._idx
-        el_per_int = 8 * mx.uint32.size // self.bits
 
         if self.keys is None or (prev + num_steps) > self.keys[0].shape[-2]:
             new_steps = (self.step + num_steps - 1) // self.step * self.step
             shape = (B, n_kv_heads, new_steps)
 
             def _init(dim):
-                return (
-                    mx.zeros((*shape, dim // el_per_int), dtype=mx.uint32),
-                    mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
-                    mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
+                return _init_quantized(
+                    shape, dim, self.group_size, self.bits, self.mode, keys.dtype
                 )
 
             def _expand(x):
@@ -1906,8 +1966,8 @@ class BatchQuantizedKVCache(_BaseCache):
         self.offset += num_steps
         self._idx += num_steps
 
-        q_keys = mx.quantize(keys, group_size=self.group_size, bits=self.bits)
-        q_values = mx.quantize(values, group_size=self.group_size, bits=self.bits)
+        q_keys = quantize_kv(keys, self.group_size, self.bits, self.mode)
+        q_values = quantize_kv(values, self.group_size, self.bits, self.mode)
         for i in range(len(self.keys)):
             self.keys[i][..., prev : self._idx, :] = q_keys[i]
             self.values[i][..., prev : self._idx, :] = q_values[i]
@@ -2090,12 +2150,15 @@ class BatchQuantizedKVCache(_BaseCache):
         if not caches:
             return cls([])
         group_size, bits = caches[0].group_size, caches[0].bits
-        if any(c.group_size != group_size or c.bits != bits for c in caches[1:]):
+        if any(
+            c.group_size != group_size or c.bits != bits or c.mode != caches[0].mode
+            for c in caches[1:]
+        ):
             raise ValueError("Cannot merge quantized KV caches with different configs")
         lengths = [int(c.offset) for c in caches]
         max_len = max(lengths)
         left_padding = [max_len - length for length in lengths]
-        out = cls(left_padding, group_size=group_size, bits=bits)
+        out = cls(left_padding, group_size=group_size, bits=bits, mode=caches[0].mode)
         sample = next((c for c in caches if c.keys is not None), None)
         if sample is None or max_len == 0:
             return out
@@ -2117,11 +2180,12 @@ class BatchQuantizedKVCache(_BaseCache):
 
         k_rows = [_row(c, "keys") for c in caches]
         v_rows = [_row(c, "values") for c in caches]
+        parts = len(sample.keys)
         out.keys = tuple(
-            mx.concatenate([r[i] for r in k_rows], axis=0) for i in range(3)
+            mx.concatenate([r[i] for r in k_rows], axis=0) for i in range(parts)
         )
         out.values = tuple(
-            mx.concatenate([r[i] for r in v_rows], axis=0) for i in range(3)
+            mx.concatenate([r[i] for r in v_rows], axis=0) for i in range(parts)
         )
         out.offset = mx.array(lengths, dtype=mx.int32)
         out.left_padding = mx.array(left_padding, dtype=mx.int32)

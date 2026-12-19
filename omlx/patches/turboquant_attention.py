@@ -1001,6 +1001,21 @@ def apply_turboquant_attention_patch() -> bool:
         mask: Optional[mx.array],
         sinks: Optional[mx.array] = None,
     ) -> mx.array:
+        # mlx's quantized SDPA multiplies affine codes only.
+        if getattr(cache, "mode", None) == "nvfp4":
+            keys, values = (
+                mx.dequantize(
+                    *parts,
+                    group_size=cache.group_size,
+                    bits=cache.bits,
+                    mode="nvfp4",
+                    dtype=queries.dtype,
+                )
+                for parts in (keys, values)
+            )
+            return mx.fast.scaled_dot_product_attention(
+                queries, keys, values, scale=scale, mask=mask, sinks=sinks
+            )
         from mlx_vlm.turboquant import TurboQuantKVCache as _TQCache
 
         from ..turboquant_kv import BatchTurboQuantKVCache, _state_length

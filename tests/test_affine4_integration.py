@@ -712,13 +712,27 @@ def test_qwen4_qsa_uniform_quantization_converts_and_updates_signature(
             assert mx.array_equal(part, restored_part).item()
 
 
-@pytest.mark.parametrize(("scheme", "bits"), [("affine8", 8.0), ("affine4", 4.0)])
+_QSA_FORMATS = {
+    "affine8": ("QSAQuantizedKVCache", 64),
+    "affine4": ("QSAQuantizedKVCache", 64),
+    "nvfp4": ("QSANvfp4KVCache", 16),
+}
+
+
+@pytest.mark.parametrize(
+    ("scheme", "bits"), [("affine8", 8.0), ("affine4", 4.0), ("nvfp4", 4.0)]
+)
 def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
     tmp_path, scheduler, scheme, bits
 ):
     block_size = 16
     tokens = list(range(100, 132))
-    quantized_types = ["ArraysCache", "QSAQuantizedKVCache", "ArraysCache", "QSAKVCache"]
+    class_name, group_size = _QSA_FORMATS[scheme]
+    quantized_types = ["ArraysCache", class_name, "ArraysCache", "QSAKVCache"]
+    other_class = (
+        "QSAQuantizedKVCache" if class_name == "QSANvfp4KVCache" else "QSANvfp4KVCache"
+    )
+    other_types = ["ArraysCache", other_class, "ArraysCache", "QSAKVCache"]
 
     def _prefix(cache_dir, expected_bits=bits, layer_types=quantized_types):
         ssd = PagedSSDCacheManager(
@@ -744,7 +758,7 @@ def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
 
     mx.random.seed(901 + int(bits))
     caches = _qwen4_layers()
-    caches[1] = qsa.QSAQuantizedKVCache(group_size=64, bits=int(bits))
+    caches[1] = getattr(qsa, class_name)(group_size=group_size, bits=int(bits))
     for arrays in (caches[0], caches[2]):
         arrays[0] = mx.random.normal((1, 2, 4)).astype(mx.bfloat16)
         arrays[1] = mx.random.normal((1, 2, 4, 4)).astype(mx.bfloat16)
@@ -791,6 +805,7 @@ def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
     for name, expected_bits, layer_types, hit in (
         ("same", bits, quantized_types, True),
         ("bf16", None, bf16_types, False),
+        ("other-4-bit", 4.0, other_types, False),
     ):
         read_dir = tmp_path / name
         shutil.copytree(cache_dir, read_dir)
@@ -803,10 +818,10 @@ def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
         if not hit:
             assert restored is None
             continue
-        assert type(restored[1]) is qsa.QSAQuantizedKVCache
+        assert type(restored[1]) is getattr(qsa, class_name)
         assert type(restored[3]) is qsa.QSAKVCache
         assert (restored[1].group_size, restored[1].bits, restored[1].offset) == (
-            64,
+            group_size,
             int(bits),
             32,
         )
@@ -863,3 +878,56 @@ def test_replacing_a_row_leaves_row_backed_caches_undensified():
     batch = _cache_batch([DeepseekV41Cache.merge([row() for _ in range(3)])])
     mtp_batch._replace_cache_rows(batch, {1: [row()]})
     assert batch.prompt_cache[0]._dense is None
+
+
+@pytest.mark.parametrize("populated", [False, True])
+def test_qwen4_qsa_nvfp4_converts_every_qsa_layer_and_names_its_signature(
+    scheduler, populated
+):
+    """NVFP4 is the KV format Qwen4 was trained with on every layer: no layer
+    stays bf16, and the SSD signature names it apart from Affine4."""
+    scheduler._turboquant_kv_scheme = "nvfp4"
+    scheduler._turboquant_kv_bits = 4.0
+    caches = _qwen4_layers()
+    if populated:
+        _fill_qsa(caches[1], 7)
+        _fill_qsa(caches[3], 7)
+
+    assert scheduler._turboquant_eligible(caches)
+    (
+        scheduler._apply_turboquant_kv_convert
+        if populated
+        else scheduler._apply_turboquant_kv_empty
+    )(caches)
+    for layer in (1, 3):
+        assert type(caches[layer]) is qsa.QSANvfp4KVCache
+        assert (caches[layer].group_size, caches[layer].bits) == (16, 4)
+        assert caches[layer].offset == (7 if populated else 0)
+
+    scheduler.model = SimpleNamespace(make_cache=_qwen4_layers)
+    types, sig_bits, _ = scheduler._infer_live_layer_cache_types()
+    assert types == ["ArraysCache", "QSANvfp4KVCache", "ArraysCache", "QSANvfp4KVCache"]
+    assert sig_bits == 4.0
+
+    if populated:
+        keys = caches[1].keys
+        assert [p.dtype for p in keys] == [mx.uint32, mx.uint8]
+        other = qsa.QSANvfp4KVCache()
+        _fill_qsa(other, 4)
+        merged = qsa.QSANvfp4KVCache.merge([caches[1], other])
+        assert type(merged) is qsa.BatchQSANvfp4KVCache
+        assert type(merged.extract(1)) is qsa.QSANvfp4KVCache
+        handler = CacheTypeRegistry.get_handler_for_object(merged)
+        restored = handler.deserialize_state(
+            handler.serialize_state(merged),
+            meta_state=handler.extract_state(merged)["meta_state"],
+        )
+        assert type(restored) is qsa.BatchQSANvfp4KVCache
+        assert restored.offset.tolist() == [7, 4]
+        for part, restored_part in zip(merged.keys, restored.keys):
+            assert mx.array_equal(part, restored_part).item()
+
+
+def test_qwen4_qsa_nvfp4_rejects_models_without_qsa_layers(scheduler):
+    scheduler._turboquant_kv_scheme = "nvfp4"
+    assert not scheduler._turboquant_eligible([KVCache(), ArraysCache(size=2)])

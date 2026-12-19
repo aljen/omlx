@@ -23,6 +23,7 @@ from omlx.patches.glm_moe_dsa.indexer_nax import (
 )
 
 from . import qsa_nax
+from .cache import dequantize_kv
 
 IndexKeyNorm = Callable[[mx.array], mx.array]
 IndexRoPE = Callable[[mx.array, mx.array], mx.array]
@@ -1399,7 +1400,8 @@ _TOKEN_MAJOR_MAX_TOKENS = 131072
 
 
 def _is_quantized_kv(kv) -> bool:
-    return isinstance(kv, (tuple, list)) and len(kv) == 3
+    """Affine (codes, scales, biases) or NVFP4 (codes, scales) K or V."""
+    return isinstance(kv, (tuple, list)) and len(kv) in (2, 3)
 
 
 def _validate_qsa_kv(
@@ -1416,12 +1418,13 @@ def _validate_qsa_kv(
     if _is_quantized_kv(keys):
         if (
             not _is_quantized_kv(values)
+            or len(values) != len(keys)
             or kv_group_size is None
             or kv_bits is None
             or keys[0].ndim != 4
             or values[0].shape != keys[0].shape
         ):
-            raise ValueError("QSA quantized keys and values must be matching 3-tuples")
+            raise ValueError("QSA quantized keys and values must be matching tuples")
         if keys[0].shape[0] != batch or keys[0].shape[1] != num_key_value_heads:
             raise ValueError("QSA K/V do not match the configured geometry")
         return True, int(keys[0].shape[2])
@@ -1540,7 +1543,7 @@ def _gather_qsa_kv(
     ):
         return _gather_dequant_affine_kv_rows(kv, indices, out_dtype=dtype)
     gathered = tuple(_gather_kv_rows(part, indices) for part in kv)
-    return mx.dequantize(*gathered, group_size=group_size, bits=bits, dtype=dtype)
+    return dequantize_kv(gathered, group_size, bits, dtype)
 
 
 def _native_sparse_gqa_ready(queries: mx.array, kv_heads: int) -> bool:
@@ -2209,17 +2212,17 @@ def contiguous_causal_gathered_qsa(
         and min(max_blocks, block_budget) == 512
         and query_tokens >= _NATIVE_MAIN_MIN_ROWS
     ):
-        keys = mx.dequantize(
-            *(mx.contiguous(x) for x in keys),
-            group_size=kv_group_size,
-            bits=kv_bits,
-            dtype=queries.dtype,
+        keys = dequantize_kv(
+            tuple(mx.contiguous(x) for x in keys),
+            kv_group_size,
+            kv_bits,
+            queries.dtype,
         )
-        values = mx.dequantize(
-            *(mx.contiguous(x) for x in values),
-            group_size=kv_group_size,
-            bits=kv_bits,
-            dtype=queries.dtype,
+        values = dequantize_kv(
+            tuple(mx.contiguous(x) for x in values),
+            kv_group_size,
+            kv_bits,
+            queries.dtype,
         )
         quantized_kv = False
 
