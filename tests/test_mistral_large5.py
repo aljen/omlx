@@ -1413,6 +1413,20 @@ def test_encode_images_matches_the_joint_pixtral_pass() -> None:
     assert mx.array_equal(alone[0], per_image[1]).item()
 
 
+def test_image_tokens_follow_the_mistral3_processor_layout() -> None:
+    model = Model(_tiny_config(with_vision=True))
+    sizes = [(56, 56), (28, 56), (56, 28)]
+    assert model.image_token_ids(sizes[0]) == [10, 10, 12, 10, 10, 13]
+    assert model.image_token_ids(sizes[1]) == [10, 10, 13]
+    assert model.image_token_ids(sizes[2]) == [10, 12, 10, 13]
+
+    tokens = [1, 5] + model.image_token_ids(sizes[0]) + [7]
+    tokens += model.image_token_ids(sizes[1]) + model.image_token_ids(sizes[2]) + [8]
+    assert model.image_token_starts(tokens, sizes) == [2, 9, 12]
+    with pytest.raises(ValueError, match="do not match"):
+        model.image_token_starts(tokens, [(56, 56), (56, 56), (56, 28)])
+
+
 def test_vision_cache_encodes_only_images_it_has_not_seen(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
