@@ -675,6 +675,23 @@ class DetokenizeResponse(BaseModel):
 # =============================================================================
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+class ModelArchitecture(BaseModel):
+    """What a listed model takes in and gives back, as OpenRouter lists it."""
+
+    input_modalities: list[str]
+    output_modalities: list[str]
+
+
+class ModelReasoning(BaseModel):
+    """The ``reasoning_effort`` values a listed model accepts."""
+
+    supported_efforts: list[str]
+
+
 class ModelInfo(BaseModel):
     """Information about an available model."""
 
@@ -687,6 +704,13 @@ class ModelInfo(BaseModel):
     # effective context window from the listing without a separate call
     # to /v1/models/status (see #1308).
     max_model_len: int | None = None
+    # OpenRouter's model-list fields, which gateway clients such as OpenCode
+    # read to configure a model without a hand-written entry.
+    context_length: int | None = Field(default=None, exclude_if=_is_none)
+    max_output_tokens: int | None = Field(default=None, exclude_if=_is_none)
+    architecture: ModelArchitecture | None = Field(default=None, exclude_if=_is_none)
+    supported_parameters: list[str] | None = Field(default=None, exclude_if=_is_none)
+    reasoning: ModelReasoning | None = Field(default=None, exclude_if=_is_none)
     # Claude Desktop (Anthropic gateway mode) extensions. Only serialized on
     # derived Claude tier alias entries (see ClaudeTierModelInfo below);
     # excluded by default so standard entries omit tier-specific metadata.

@@ -32,6 +32,9 @@ class _Pool:
             "models": self._models,
         }
 
+    def get_entry(self, model_id: str) -> None:
+        return None
+
 
 def _model(model_id: str, config_model_type: str = "llama", **extra) -> dict:
     return {
