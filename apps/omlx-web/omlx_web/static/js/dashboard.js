@@ -712,6 +712,7 @@
             externalBaseUrl: localStorage.getItem('omlx_bench_external_base_url') || '',
             externalApiKey: localStorage.getItem('omlx_bench_external_api_key') || '',
             externalModel: localStorage.getItem('omlx_bench_external_model') || '',
+            externalLegacyBenchmark: localStorage.getItem('omlx_bench_external_legacy') === 'true',
             // { base_url, model } snapshot of the current run when external
             // (no API key — used for the text export header)
             benchRunExternal: null,
@@ -5662,6 +5663,7 @@
                 localStorage.setItem('omlx_bench_external_base_url', this.externalBaseUrl.trim());
                 localStorage.setItem('omlx_bench_external_api_key', this.externalApiKey);
                 localStorage.setItem('omlx_bench_external_model', this.externalModel.trim());
+                localStorage.setItem('omlx_bench_external_legacy', String(this.externalLegacyBenchmark));
             },
 
             externalConfigValid() {
@@ -5692,7 +5694,8 @@
 
                 const protectedFields = new Set([
                     'model', 'messages', 'stream', 'stream_options',
-                    'max_tokens', 'temperature', 'api_key', 'authorization',
+                    'max_tokens', 'temperature', 'cache_salt', 'cache_prompt',
+                    'api_key', 'authorization',
                 ]);
                 const blocked = Object.keys(value).filter(
                     key => protectedFields.has(key.toLowerCase())
@@ -5770,7 +5773,9 @@
                     generation_length: this.benchGenerationLength,
                     batch_sizes: batchSizes,
                     force_lm_engine: this.benchExternalEnabled ? false : this.benchForceLmEngine,
-                    external: this.benchExternalEnabled ? this.externalRequestBody() : null,
+                    external: this.benchExternalEnabled
+                        ? { ...this.externalRequestBody(), legacy_benchmark: this.externalLegacyBenchmark }
+                        : null,
                 });
 
                 if (this.benchRunning) {

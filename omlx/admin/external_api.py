@@ -47,6 +47,7 @@ PROTECTED_EXTRA_BODY_FIELDS = frozenset({
     "max_tokens",
     "temperature",
     "cache_salt",
+    "cache_prompt",
     "api_key",
     "authorization",
 })
@@ -68,6 +69,10 @@ class ExternalEndpointConfig(BaseModel):
     # mid-reasoning. Applied as a floor — a benchmark's own budget is never
     # shrunk (e.g. LiveCodeBench keeps its 16384 when this is 8192).
     max_tokens_override: int | None = Field(default=None, ge=1, le=1_000_000)
+    # Throughput runs only: benchmark as before repeatable prompts, for a
+    # server that rejects the cache fields or cannot keep a prompt out of its
+    # cache. Each prompt gets a unique first line and no cache field is sent.
+    legacy_benchmark: bool = False
 
     @field_validator("base_url")
     @classmethod
@@ -372,12 +377,17 @@ class ExternalAPIClient:
 
         Requires the endpoint to return usage via stream_options
         (include_usage); raises ExternalEndpointError otherwise because
-        token counts cannot be measured accurately without it. The request
-        keeps out of the server's prefix cache: oMLX reads ``X-oMLX-Cache``,
-        Splash and vLLM a ``cache_salt`` no other request shares.
+        token counts cannot be measured accurately without it. Outside a
+        legacy benchmark the request keeps out of the server's prefix cache:
+        oMLX reads ``X-oMLX-Cache``, llama.cpp ``cache_prompt``, Splash, vLLM
+        and SGLang a ``cache_salt`` no other request shares.
         """
         body = self._build_body(messages, max_tokens, temperature, stream=True)
-        body["cache_salt"] = uuid.uuid4().hex
+        headers = {}
+        if not self._config.legacy_benchmark:
+            body["cache_salt"] = uuid.uuid4().hex
+            body["cache_prompt"] = False
+            headers["X-oMLX-Cache"] = "off"
         start_time = time.perf_counter()
         first_content_time: Optional[float] = None
         last_content_time: Optional[float] = None
@@ -386,7 +396,7 @@ class ExternalAPIClient:
 
         try:
             async with self._client.stream(
-                "POST", self._chat_url, json=body, headers={"X-oMLX-Cache": "off"}
+                "POST", self._chat_url, json=body, headers=headers
             ) as response:
                 if response.status_code != 200:
                     error_body = await response.aread()

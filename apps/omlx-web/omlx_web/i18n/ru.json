@@ -1789,6 +1789,8 @@
   "bench.config.external_base_url": "Базовый URL",
   "bench.config.external_api_key": "API-ключ",
   "bench.config.external_model": "Название модели",
+  "bench.config.external_legacy": "Legacy benchmark",
+  "bench.config.external_legacy_hint": "For a server that rejects the cache_salt or cache_prompt fields or cannot keep a prompt out of its cache. Each prompt starts with a unique line, so results no longer repeat from run to run.",
   "acc_bench.config.external_extra_body": "Дополнительное тело запроса (JSON)",
   "bench.config.single_request": "Тесты по одному запросу",
   "bench.config.generation_length": "Generation length",

@@ -2115,6 +2115,15 @@ class TestGenerateExternalPrompt:
         assert _generate_external_prompt(1024) == _generate_external_prompt(1024)
         assert len({_generate_external_prompt(1024, index=i) for i in range(8)}) == 8
 
+    def test_legacy_prompts_start_with_a_unique_line(self):
+        from omlx.admin.benchmark import _generate_external_prompt
+
+        a = _generate_external_prompt(1024, legacy=True)
+        b = _generate_external_prompt(1024, legacy=True)
+        assert a.startswith("BENCH-") and b.startswith("BENCH-")
+        assert a != b
+        assert len(a) == len(b) == 1024 * 4
+
 
 class TestRunExternalBenchmark:
     def _make_run(self, prompt_lengths=None, batch_sizes=None):
@@ -2169,6 +2178,26 @@ class TestRunExternalBenchmark:
         assert run.upload_state["phase"] == "skipped"
         assert run.upload_state["skipped_reason"] == "external_endpoint"
         client.aclose.assert_awaited()
+
+    @pytest.mark.parametrize("legacy", [False, True])
+    async def test_prompts_repeat_unless_the_run_is_legacy(self, legacy):
+        prompts = []
+        for _ in range(2):
+            run = self._make_run(prompt_lengths=[1024], batch_sizes=[2])
+            run.request.external.legacy_benchmark = legacy
+            client = self._mock_client()
+            with patch("omlx.admin.benchmark.ExternalAPIClient", return_value=client):
+                await run_benchmark(run, MagicMock())
+            prompts.append(
+                [
+                    call.kwargs["messages"][0]["content"]
+                    for call in client.stream_chat_completion.await_args_list
+                ]
+            )
+
+        assert len(prompts[0]) == 4
+        assert (prompts[0] == prompts[1]) is not legacy
+        assert all(text.startswith("BENCH-") is legacy for text in prompts[0])
 
     async def test_single_result_uses_usage_token_counts(self):
         run = self._make_run(prompt_lengths=[4096])
