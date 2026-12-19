@@ -1477,10 +1477,9 @@ _GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next", "bailing_moe_v3_vl"}
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are
 # excluded: their audio-aware pipeline owns input assembly.
-_CACHED_INPUT_FAST_PREPARE_MODEL_TYPES = _QWEN_VISION_MODELS - {
-    "mimo_v2",
-    "mimo_v2_flash",
-}
+_CACHED_INPUT_FAST_PREPARE_MODEL_TYPES = (
+    _QWEN_VISION_MODELS - {"mimo_v2", "mimo_v2_flash"}
+) | {"mistral_large5"}
 
 
 def _grid_row(image_grid_thw: Any, i: int) -> Optional[List[int]]:
@@ -4068,7 +4067,10 @@ class VLMBatchedEngine(BaseEngine):
             rows_idx = mx.array(miss_idx)
             pv_miss = pixel_values[rows_idx]
             miss_inputs["image_sizes"] = extra_model_inputs["image_sizes"][rows_idx]
-            grids = [None] * num_images
+            grids = [
+                self._vision_cache_grid(extra_model_inputs, i)
+                for i in range(num_images)
+            ]
         else:
             grid_thw = extra_model_inputs.get("image_grid_thw")
             if (
@@ -4140,6 +4142,16 @@ class VLMBatchedEngine(BaseEngine):
             )
             return None
 
+    def _vision_cache_grid(self, extra_model_inputs: dict, i: int) -> list[int] | None:
+        """What the vision cache keeps beside image ``i``'s features to rebuild its tokens.
+
+        Qwen-style models keep the patch grid ``[t, h, w]``; Pixtral keeps the
+        processed image size ``[h, w]``.
+        """
+        if self.model_type == "mistral_large5":
+            return [int(v) for v in extra_model_inputs["image_sizes"][i].tolist()]
+        return _grid_row(extra_model_inputs.get("image_grid_thw"), i)
+
     def _try_build_cached_vision_inputs(
         self,
         prompt: str,
@@ -4166,26 +4178,39 @@ class VLMBatchedEngine(BaseEngine):
             tokenizer = getattr(processor, "tokenizer", None)
             image_processor = getattr(processor, "image_processor", None)
             config = self._vlm_model.config
-            vs_id = getattr(config, "vision_start_token_id", None)
-            ve_id = getattr(config, "vision_end_token_id", None)
             it_id = getattr(config, "image_token_id", None)
-            if (
-                tokenizer is None
-                or image_processor is None
-                or vs_id is None
-                or ve_id is None
-                or it_id is None
-            ):
+            if tokenizer is None or image_processor is None or it_id is None:
                 return None
-            merge_sq = int(getattr(image_processor, "merge_size", 2)) ** 2
-            vs_tok = tokenizer.convert_ids_to_tokens(vs_id)
-            it_tok = tokenizer.convert_ids_to_tokens(it_id)
-            ve_tok = tokenizer.convert_ids_to_tokens(ve_id)
-            if not all(isinstance(t, str) for t in (vs_tok, it_tok, ve_tok)):
-                return None
-            marker = vs_tok + it_tok + ve_tok
+            pixtral = model_type == "mistral_large5"
+            if pixtral:
+                marker = processor.image_token
+
+                def image_rows(grid: list[int]) -> int | None:
+                    return self._vlm_model.image_feature_rows([grid])[0]
+
+                image_tokens = self._vlm_model.image_token_ids
+            else:
+                vs_id = getattr(config, "vision_start_token_id", None)
+                ve_id = getattr(config, "vision_end_token_id", None)
+                if vs_id is None or ve_id is None:
+                    return None
+                merge_sq = int(getattr(image_processor, "merge_size", 2)) ** 2
+                vs_tok = tokenizer.convert_ids_to_tokens(vs_id)
+                it_tok = tokenizer.convert_ids_to_tokens(it_id)
+                ve_tok = tokenizer.convert_ids_to_tokens(ve_id)
+                if not all(isinstance(t, str) for t in (vs_tok, it_tok, ve_tok)):
+                    return None
+                marker = vs_tok + it_tok + ve_tok
+
+                def image_rows(grid: list[int]) -> int | None:
+                    patches = grid[0] * grid[1] * grid[2]
+                    return patches // merge_sq if patches % merge_sq == 0 else None
+
+                def image_tokens(grid: list[int]) -> list[int]:
+                    return [vs_id] + [it_id] * image_rows(grid) + [ve_id]
+
             # Manual expansion is only equivalent to the processor when every
-            # placeholder in the prompt is the canonical marker triple.
+            # placeholder in the prompt is the canonical marker.
             if prompt.count(marker) != len(images):
                 return None
 
@@ -4199,8 +4224,7 @@ class VLMBatchedEngine(BaseEngine):
                 if (
                     feat is not None
                     and grid is not None
-                    and (grid[0] * grid[1] * grid[2]) % merge_sq == 0
-                    and feat.shape[0] == (grid[0] * grid[1] * grid[2]) // merge_sq
+                    and feat.shape[0] == image_rows(grid)
                 ):
                     feats.append(feat)
                     grids.append(grid)
@@ -4222,15 +4246,19 @@ class VLMBatchedEngine(BaseEngine):
                     prompts=[marker * len(miss_idx)],
                 )
                 miss_pv = miss_inputs.get("pixel_values")
-                miss_grid = miss_inputs.get("image_grid_thw")
-                if miss_pv is None or miss_grid is None:
+                if miss_pv is None:
                     return None
                 miss_grids = [
-                    _grid_row(miss_grid, k) for k in range(len(miss_idx))
+                    self._vision_cache_grid(miss_inputs, k)
+                    for k in range(len(miss_idx))
                 ]
                 if any(g is None for g in miss_grids):
                     return None
-                miss_kw = {"image_grid_thw": mx.array(miss_grids)}
+                miss_kw = (
+                    {"image_sizes": miss_inputs["image_sizes"]}
+                    if pixtral
+                    else {"image_grid_thw": mx.array(miss_grids)}
+                )
                 features_miss = self._compute_vision_features(miss_pv, miss_kw)
                 if features_miss is None:
                     return None
@@ -4255,8 +4283,7 @@ class VLMBatchedEngine(BaseEngine):
                 pads = iter(grids)
                 for token in prompt.token_ids:
                     if token == it_id:
-                        t, h, w = next(pads)
-                        token_ids.extend([it_id] * ((t * h * w) // merge_sq))
+                        token_ids.extend([it_id] * image_rows(next(pads)))
                     else:
                         token_ids.append(token)
             else:
@@ -4266,10 +4293,7 @@ class VLMBatchedEngine(BaseEngine):
                         enc = tokenizer(chunk, add_special_tokens=False)
                         token_ids.extend(enc["input_ids"])
                     if k < len(chunks) - 1:
-                        t, h, w = grids[k]
-                        token_ids.append(vs_id)
-                        token_ids.extend([it_id] * ((t * h * w) // merge_sq))
-                        token_ids.append(ve_id)
+                        token_ids.extend(image_tokens(grids[k]))
 
             combined = mx.concatenate(feats, axis=0)
             pad_total = sum(1 for t in token_ids if t == it_id)
@@ -4279,18 +4303,22 @@ class VLMBatchedEngine(BaseEngine):
             pixel_values = (
                 miss_pv if miss_idx else mx.zeros((0, 1), dtype=mx.float32)
             )
-            return {
+            inputs = {
                 "input_ids": mx.array([token_ids]),
                 "attention_mask": mx.ones((1, len(token_ids)), dtype=mx.int32),
                 # Non-None empty tensor keeps the model's multimodal branch
                 # taken; with cached_image_features the tower skips it anyway.
                 "pixel_values": pixel_values,
-                "image_grid_thw": mx.array(grids),
-                "mm_token_type_ids": mx.array(
-                    [[1 if t == it_id else 0 for t in token_ids]]
-                ),
                 "cached_image_features": combined,
             }
+            if pixtral:
+                inputs["image_sizes"] = mx.array(grids)
+            else:
+                inputs["image_grid_thw"] = mx.array(grids)
+                inputs["mm_token_type_ids"] = mx.array(
+                    [[1 if t == it_id else 0 for t in token_ids]]
+                )
+            return inputs
         except Exception:
             logger.debug(
                 "Cached-input fast path failed; falling back to full preprocessing",
@@ -5042,11 +5070,12 @@ class VLMBatchedEngine(BaseEngine):
                                 features, num_images, extra_model_inputs
                             )
                             if per_features is not None:
-                                grid_thw = extra_model_inputs.get("image_grid_thw")
                                 for j, (h, f) in enumerate(
                                     zip(per_hashes, per_features)
                                 ):
-                                    grid = _grid_row(grid_thw, j)
+                                    grid = self._vision_cache_grid(
+                                        extra_model_inputs, j
+                                    )
                                     self._vision_cache.put(
                                         h, self._model_name, f, grid=grid
                                     )
