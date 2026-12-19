@@ -21,6 +21,8 @@ def prepare_case(
     spans=None,
     counts=(1, 1),
     model_type="qwen3_5",
+    image_sizes=None,
+    token_starts=None,
 ):
     engine = VLMBatchedEngine(model_name="boundary-test")
     engine._processor = MagicMock()
@@ -28,10 +30,14 @@ def prepare_case(
     engine._processor.apply_chat_template.side_effect = lambda messages, **kwargs: str(
         len(messages)
     )
+    engine._processor.tokenizer.apply_chat_template.side_effect = (
+        engine._processor.apply_chat_template.side_effect
+    )
     engine._vlm_model = MagicMock()
     engine._vlm_model.__contains__.return_value = True
     engine._vlm_model.config.model_type = model_type
     engine._vlm_model.config.image_token_id = 99
+    engine._vlm_model.image_token_starts.return_value = token_starts
     engine._vlm_model.get_input_embeddings.return_value = SimpleNamespace(
         inputs_embeds=mx.zeros((1, len(full), 1))
     )
@@ -51,6 +57,8 @@ def prepare_case(
             data["image_grid_thw"] = mx.array(grid)
         if spans is not None and index == len(messages):
             data["image_spans"] = spans
+        if image_sizes is not None and index == len(messages):
+            data["image_sizes"] = mx.array(image_sizes)
         return data
 
     with patch("mlx_vlm.utils.prepare_inputs", side_effect=prepare) as mocked:
@@ -139,6 +147,23 @@ def test_deepseek_v41_spans_avoid_prefix_processor_calls():
     )
     assert calls == 1
     assert result[4] == 4
+    assert result[5] == [
+        (4, compute_image_hash(images[:2])),
+        (16, compute_image_hash(images)),
+    ]
+
+
+def test_mistral_large5_token_starts_avoid_prefix_processor_calls():
+    full = [1] * 4 + [99] * 8 + [2] * 4 + [99] * 4 + [3] * 4
+    result, images, calls = prepare_case(
+        full,
+        {1: full[:4], 3: full[:16]},
+        counts=(2, 1),
+        model_type="mistral_large5",
+        image_sizes=[[28, 28]] * 3,
+        token_starts=[4, 8, 16],
+    )
+    assert calls == 1
     assert result[5] == [
         (4, compute_image_hash(images[:2])),
         (16, compute_image_hash(images)),

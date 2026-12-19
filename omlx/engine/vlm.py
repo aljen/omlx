@@ -4788,6 +4788,10 @@ class VLMBatchedEngine(BaseEngine):
                 image_starts = None
                 if model_type == "deepseek_v41":
                     image_starts = [start for start, _ in inputs["image_spans"]]
+                elif model_type == "mistral_large5":
+                    image_starts = self._vlm_model.image_token_starts(
+                        token_ids, inputs["image_sizes"]
+                    )
                 elif (
                     model_type in _GRID_VISION_MODELS
                     and inputs.get("image_grid_thw") is not None

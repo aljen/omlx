@@ -64,12 +64,51 @@ class Model(nn.Module):
             outputs.append(emb_b)
         return mx.stack(outputs, axis=0)
 
-    def image_feature_rows(self, image_sizes: Any) -> list[int]:
-        """Number of projected feature rows (``[IMG]`` tokens) of each image."""
+    def image_feature_grids(self, image_sizes: Any) -> list[tuple[int, int]]:
+        """``(rows, cols)`` of each image's projected features, one ``[IMG]`` each."""
         assert self.multi_modal_projector is not None
         m = self.config.spatial_merge_size
         grids = self.multi_modal_projector.patch_merger.grid_sizes(image_sizes)
-        return [(h // m) * (w // m) for h, w in grids]
+        return [(h // m, w // m) for h, w in grids]
+
+    def image_feature_rows(self, image_sizes: Any) -> list[int]:
+        """Number of projected feature rows (``[IMG]`` tokens) of each image."""
+        return [rows * cols for rows, cols in self.image_feature_grids(image_sizes)]
+
+    def image_token_ids(self, image_size: Any) -> list[int]:
+        """The tokens the processor expands one image into.
+
+        Rows of ``[IMG]`` separated by ``[IMG_BREAK]``, closed by ``[IMG_END]``.
+        """
+        ((rows, cols),) = self.image_feature_grids([image_size])
+        ids: list[int] = []
+        for row in range(rows):
+            ids.extend([self.config.image_token_index] * cols)
+            ids.append(
+                self.config.image_break_token_id
+                if row < rows - 1
+                else self.config.image_end_token_id
+            )
+        return ids
+
+    def image_token_starts(self, token_ids: list[int], image_sizes: Any) -> list[int]:
+        """Position of each image's first ``[IMG]`` token in ``token_ids``."""
+        image_id = self.config.image_token_index
+        end_id = self.config.image_end_token_id
+        starts: list[int] = []
+        counts: list[int] = []
+        count = 0
+        for i, token in enumerate(token_ids):
+            if token == image_id:
+                if count == 0:
+                    starts.append(i)
+                count += 1
+            elif token == end_id and count:
+                counts.append(count)
+                count = 0
+        if count or counts != self.image_feature_rows(image_sizes):
+            raise ValueError("Image tokens do not match the image sizes")
+        return starts
 
     def encode_images(
         self, pixel_values: mx.array | list[Any], image_sizes: Any = None
