@@ -125,6 +125,7 @@ class TestExternalEndpointConfig:
             "max_tokens",
             "temperature",
             "cache_salt",
+            "cache_prompt",
             "api_key",
             "authorization",
             "Authorization",
@@ -198,22 +199,24 @@ class TestStreamChatCompletion:
         assert captured["body"]["stream"] is True
         assert captured["body"]["stream_options"] == {"include_usage": True}
 
-    async def test_each_request_keeps_out_of_the_server_prefix_cache(self):
-        """Benchmark prompts repeat across runs, so the server must not serve
-        them from its prefix cache: oMLX reads the header, Splash and vLLM a
-        salt no other request shares."""
+    async def _send_twice(self, **config_overrides):
         seen = []
 
         def handler(request):
+            body = json.loads(request.content)
             seen.append(
-                (request.headers.get("x-omlx-cache"), json.loads(request.content)["cache_salt"])
+                (
+                    request.headers.get("x-omlx-cache"),
+                    body.get("cache_salt"),
+                    body.get("cache_prompt"),
+                )
             )
             return httpx.Response(
                 200,
                 content=_sse_body([_content_chunk("x"), _usage_chunk(prompt=10, completion=1)]),
             )
 
-        client = _client(handler)
+        client = _client(handler, **config_overrides)
         try:
             for _ in range(2):
                 await client.stream_chat_completion(
@@ -223,9 +226,24 @@ class TestStreamChatCompletion:
                 )
         finally:
             await client.aclose()
+        return seen
 
-        assert [header for header, _ in seen] == ["off", "off"]
-        assert len({salt for _, salt in seen}) == 2
+    async def test_each_request_keeps_out_of_the_server_prefix_cache(self):
+        """Benchmark prompts repeat across runs, so the server must not serve
+        them from its prefix cache: oMLX reads the header, llama.cpp
+        cache_prompt, Splash and vLLM a salt no other request shares."""
+        seen = await self._send_twice()
+
+        assert [(header, prompt) for header, _, prompt in seen] == [
+            ("off", False),
+            ("off", False),
+        ]
+        assert len({salt for _, salt, _ in seen}) == 2
+
+    async def test_legacy_benchmark_sends_no_cache_fields(self):
+        seen = await self._send_twice(legacy_benchmark=True)
+
+        assert seen == [(None, None, None), (None, None, None)]
 
     async def test_missing_usage_is_hard_error(self):
         def handler(request):

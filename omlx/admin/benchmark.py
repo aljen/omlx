@@ -838,14 +838,18 @@ def _generate_external_prompt(
         BenchmarkContextProfile | str
     ) = BenchmarkContextProfile.CODE_PYTHON,
     index: int = 0,
+    legacy: bool = False,
 ) -> str:
     """Generate an approximately target_tokens-long prompt without a tokenizer,
-    the same on every run (see ``_corpus_text``)."""
+    the same on every run (see ``_corpus_text``). A legacy prompt starts with
+    a unique line instead, so no server can serve it from its cache."""
     profile = BenchmarkContextProfile(context_profile)
     spec = BENCHMARK_CONTEXT_PROFILES[profile]
-    return _corpus_text(
-        profile, index, max(1, round(target_tokens * spec.chars_per_token))
-    )
+    chars = max(1, round(target_tokens * spec.chars_per_token))
+    if not legacy:
+        return _corpus_text(profile, index, chars)
+    prefix = f"BENCH-{uuid.uuid4().hex} "
+    return prefix + _corpus_text(profile, 0, max(0, chars - len(prefix)))
 
 
 def _compute_single_metrics(
@@ -2836,6 +2840,7 @@ async def _run_external_benchmark(run: BenchmarkRun) -> None:
                     "content": _generate_external_prompt(
                         _warmup_prompt_tokens(request.warmup_mode),
                         request.context_profile,
+                        legacy=request.external.legacy_benchmark,
                     ),
                 }
             ],
@@ -2863,7 +2868,11 @@ async def _run_external_benchmark(run: BenchmarkRun) -> None:
 
             metrics = await _run_external_single_test(
                 client=client,
-                prompt=_generate_external_prompt(pp_len, request.context_profile),
+                prompt=_generate_external_prompt(
+                    pp_len,
+                    request.context_profile,
+                    legacy=request.external.legacy_benchmark,
+                ),
                 max_tokens=request.generation_length,
             )
 
@@ -2894,7 +2903,12 @@ async def _run_external_benchmark(run: BenchmarkRun) -> None:
             batch_metrics = await _run_external_batch_test(
                 client=client,
                 prompts=[
-                    _generate_external_prompt(1024, request.context_profile, index)
+                    _generate_external_prompt(
+                        1024,
+                        request.context_profile,
+                        index,
+                        legacy=request.external.legacy_benchmark,
+                    )
                     for index in range(batch_size)
                 ],
                 max_tokens=request.generation_length,
