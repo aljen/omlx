@@ -21,6 +21,7 @@ from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.thinking import prompt_opens_thinking
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.cache.paged_ssd_cache import numerics_revision_for_model
+from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
 from omlx.model_discovery import estimate_model_size
@@ -1384,6 +1385,75 @@ def test_mistral5_prompt_uses_native_think_ids(tmp_path) -> None:
     assert prompt_opens_thinking(tokenizer, "[THINK]a[/THINK]") == (False, "<think>")
     for boundary in boundaries:
         assert not prompt_opens_thinking(tokenizer, "[THINK]" + boundary)[0]
+
+
+def _padded_images(sizes: list[tuple[int, int]]) -> tuple[mx.array, mx.array]:
+    pixels = mx.zeros(
+        (len(sizes), 3, max(h for h, _ in sizes), max(w for _, w in sizes))
+    )
+    for i, (h, w) in enumerate(sizes):
+        pixels[i, :, :h, :w] = mx.random.normal((3, h, w), key=mx.random.key(i))
+    return pixels, mx.array(sizes)
+
+
+def test_encode_images_matches_the_joint_pixtral_pass() -> None:
+    model = Model(_tiny_config(with_vision=True))
+    pixels, image_sizes = _padded_images([(56, 56), (28, 56), (56, 28)])
+    hidden, _ = model.vision_tower(
+        pixels.transpose(0, 2, 3, 1), image_sizes=image_sizes
+    )
+    joint = model.multi_modal_projector(hidden.squeeze(0), image_sizes)
+
+    per_image = model.encode_images(pixels, image_sizes)
+
+    assert [f.shape[0] for f in per_image] == [4, 2, 2]
+    assert model.image_feature_rows(image_sizes) == [4, 2, 2]
+    assert mx.allclose(mx.concatenate(per_image), joint, atol=1e-5).item()
+    alone = model.encode_images(pixels[1:2, :, :28, :56], image_sizes[1:2])
+    assert mx.array_equal(alone[0], per_image[1]).item()
+
+
+def test_vision_cache_encodes_only_images_it_has_not_seen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = Model(_tiny_config(with_vision=True))
+    eng = VLMBatchedEngine.__new__(VLMBatchedEngine)
+    eng._vlm_model = model
+    eng._model_name = "nemochonk"
+    eng._vision_cache = VisionFeatureSSDCache(cache_dir=None, max_memory_entries=8)
+    pixels, image_sizes = _padded_images([(56, 56), (28, 56), (56, 28)])
+    expected = mx.concatenate(model.encode_images(pixels, image_sizes))
+
+    seen = mx.array([0, 2])
+    first_inputs = {"image_sizes": image_sizes[seen]}
+    first = eng._compute_vision_features(pixels[seen], first_inputs)
+    for key, f in zip(
+        ("h0", "h2"), eng._split_vision_features(first, 2, first_inputs), strict=True
+    ):
+        eng._vision_cache.put(key, eng._model_name, f)
+
+    tower_call = type(model.vision_tower).__call__
+    encoded = []
+
+    def counting_call(self, x, *args, **kwargs):
+        encoded.append(tuple(x.shape[1:3]))
+        return tower_call(self, x, *args, **kwargs)
+
+    monkeypatch.setattr(type(model.vision_tower), "__call__", counting_call)
+    hashes = ["h0", "h1", "h2"]
+    out = eng._encode_missing_vision_features(
+        pixels,
+        {"image_sizes": image_sizes},
+        [eng._vision_cache.get(h, eng._model_name) for h in hashes],
+        hashes,
+        image_token_count=8,
+    )
+    stored = eng._vision_cache.get("h1", eng._model_name)
+    eng._vision_cache.close()
+
+    assert encoded == [(28, 56)]
+    assert mx.array_equal(out, expected).item()
+    assert mx.array_equal(stored, expected[4:6]).item()
 
 
 def test_output_parser_normalizes_mistral5_think_tokens() -> None:

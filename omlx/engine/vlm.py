@@ -3930,6 +3930,12 @@ class VLMBatchedEngine(BaseEngine):
             features = model.encode_images(pixel_values, **extra_model_inputs)
             return mx.concatenate(features, axis=0)
 
+        if model_type == "mistral_large5":
+            features = model.encode_images(
+                pixel_values, extra_model_inputs.get("image_sizes")
+            )
+            return mx.concatenate(features, axis=0)
+
         # Strategy 1: upstream encode_image (gemma4 and future models)
         if hasattr(model, "encode_image"):
             image_grid_thw = extra_model_inputs.get("image_grid_thw")
@@ -4045,43 +4051,51 @@ class VLMBatchedEngine(BaseEngine):
     ) -> Optional[mx.array]:
         """Encode only uncached images and combine with cached ones in order.
 
-        Qwen-style towers attend within each image, so a subset encodes
-        independently. Returns None when the request cannot be split safely.
+        Qwen-style and Pixtral towers attend within each image, so a subset
+        encodes independently. Returns None when the request cannot be split
+        safely.
         """
         model = self._vlm_model
         model_type = self.model_type or ""
-        grid_thw = extra_model_inputs.get("image_grid_thw")
-        if (
-            model_type not in _QWEN_VISION_MODELS
-            or hasattr(model, "encode_image")
-            or grid_thw is None
-            or pixel_values is None
-            or not hasattr(pixel_values, "shape")
-            or pixel_values.ndim != 2
-        ):
-            return None
-
         num_images = len(cached_per_image)
         miss_idx = [i for i, f in enumerate(cached_per_image) if f is None]
         if not miss_idx or len(miss_idx) == num_images:
             return None
 
-        grids = [_grid_row(grid_thw, i) for i in range(num_images)]
-        if any(g is None for g in grids):
-            return None
-
-        rows = [t * h * w for t, h, w in grids]
-        if sum(rows) != pixel_values.shape[0]:
-            return None
-
-        vision_tower = getattr(model, "vision_tower", None)
-        merge_sq = getattr(vision_tower, "spatial_merge_size", 2) ** 2
-        # A token count mismatch means a different resize regime.
-        for f, (t, h, w) in zip(cached_per_image, grids):
-            if f is not None and f.shape[0] != (t * h * w) // merge_sq:
+        miss_inputs = dict(extra_model_inputs)
+        if model_type == "mistral_large5":
+            # One padded image per batch row; image_sizes holds each extent.
+            rows_idx = mx.array(miss_idx)
+            pv_miss = pixel_values[rows_idx]
+            miss_inputs["image_sizes"] = extra_model_inputs["image_sizes"][rows_idx]
+            grids = [None] * num_images
+        else:
+            grid_thw = extra_model_inputs.get("image_grid_thw")
+            if (
+                model_type not in _QWEN_VISION_MODELS
+                or hasattr(model, "encode_image")
+                or grid_thw is None
+                or pixel_values is None
+                or not hasattr(pixel_values, "shape")
+                or pixel_values.ndim != 2
+            ):
                 return None
 
-        try:
+            grids = [_grid_row(grid_thw, i) for i in range(num_images)]
+            if any(g is None for g in grids):
+                return None
+
+            rows = [t * h * w for t, h, w in grids]
+            if sum(rows) != pixel_values.shape[0]:
+                return None
+
+            vision_tower = getattr(model, "vision_tower", None)
+            merge_sq = getattr(vision_tower, "spatial_merge_size", 2) ** 2
+            # A token count mismatch means a different resize regime.
+            for f, (t, h, w) in zip(cached_per_image, grids):
+                if f is not None and f.shape[0] != (t * h * w) // merge_sq:
+                    return None
+
             offsets = [0]
             for r in rows:
                 offsets.append(offsets[-1] + r)
@@ -4089,9 +4103,9 @@ class VLMBatchedEngine(BaseEngine):
                 [pixel_values[offsets[i] : offsets[i + 1]] for i in miss_idx],
                 axis=0,
             )
-            grid_miss = mx.array([grids[i] for i in miss_idx])
-            miss_inputs = dict(extra_model_inputs)
-            miss_inputs["image_grid_thw"] = grid_miss
+            miss_inputs["image_grid_thw"] = mx.array([grids[i] for i in miss_idx])
+
+        try:
             features_miss = self._compute_vision_features(pv_miss, miss_inputs)
             if features_miss is None:
                 return None
@@ -4295,6 +4309,7 @@ class VLMBatchedEngine(BaseEngine):
         Returns a list of per-image feature tensors, or None if the model
         architecture does not support splitting.
         """
+        counts = None
         if self.model_type == "deepseek_v4":
             grid = extra_model_inputs["image_grid_hw"].tolist()
             ratio = self._vlm_model.config.vision_downsample_ratio
@@ -4302,8 +4317,15 @@ class VLMBatchedEngine(BaseEngine):
                 ((h + ratio - 1) // ratio) * ((w + ratio - 1) // ratio)
                 for h, w in grid
             ]
+        elif self.model_type == "mistral_large5":
+            counts = self._vlm_model.image_feature_rows(
+                extra_model_inputs["image_sizes"]
+            )
+        if counts is not None:
             if len(counts) != num_images or sum(counts) != features.shape[0]:
-                raise ValueError("DeepSeek V4 cached features do not match image grids")
+                raise ValueError(
+                    f"{self.model_type} vision features do not match image grids"
+                )
             offsets = [sum(counts[:i + 1]) for i in range(len(counts))]
             return list(mx.split(features, offsets[:-1], axis=0))
 

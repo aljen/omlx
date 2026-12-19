@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pixtral vision tower wrapper and multimodal projector for Mistral Large 5."""
 
+from typing import Any
+
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.models.pixtral.config import VisionConfig as PixtralVisionConfig
@@ -24,15 +26,19 @@ class MistralLarge5PatchMerger(nn.Module):
             bias=False,
         )
 
-    def __call__(self, image_features: mx.array, image_sizes: mx.array) -> mx.array:
-        m = self.spatial_merge_size
-        grid_sizes = [
+    def grid_sizes(self, image_sizes: Any) -> list[tuple[int, int]]:
+        """Patch grid ``(rows, cols)`` of each image from its pixel size."""
+        return [
             (
                 int(sz[0].item() if hasattr(sz[0], "item") else sz[0]) // self.patch_size,
                 int(sz[1].item() if hasattr(sz[1], "item") else sz[1]) // self.patch_size,
             )
             for sz in image_sizes
         ]
+
+    def __call__(self, image_features: mx.array, image_sizes: mx.array) -> mx.array:
+        m = self.spatial_merge_size
+        grid_sizes = self.grid_sizes(image_sizes)
         if image_features.ndim == 3 and image_features.shape[0] == 1:
             image_features = image_features.squeeze(0)
         d = image_features.shape[-1]
