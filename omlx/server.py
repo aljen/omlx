@@ -146,7 +146,9 @@ from .api.openai_models import (
     CompletionTokensDetails,
     DetokenizeRequest,
     DetokenizeResponse,
+    ModelArchitecture,
     ModelInfo,
+    ModelReasoning,
     ModelsResponse,
     PromptTokensDetails,
     TokenizeChatRequest,
@@ -4012,12 +4014,65 @@ async def _create_markitdown_chat_completion(
     )
 
 
+# OpenRouter treats a model as a chat model when its outputs include "text".
+_LISTED_MODALITIES: dict[str, tuple[list[str], list[str]]] = {
+    "llm": (["text"], ["text"]),
+    "vlm": (["text", "image"], ["text"]),
+    "embedding": (["text"], ["embeddings"]),
+    "reranker": (["text"], []),
+    "decision": (["text"], []),
+    "audio_stt": (["audio"], []),
+    "audio_tts": (["text"], ["audio"]),
+    "audio_sts": (["audio"], ["audio"]),
+    "markitdown": (["file"], []),
+}
+
+
+def _listed_architecture(model_type: str | None) -> ModelArchitecture | None:
+    modalities = _LISTED_MODALITIES.get(model_type)
+    if modalities is None:
+        return None
+    return ModelArchitecture(
+        input_modalities=modalities[0], output_modalities=modalities[1]
+    )
+
+
+def _listing_capabilities(
+    status_entry: dict, model_id: str, settings: ModelSettings | None
+) -> dict:
+    """OpenRouter-style capability fields for one /v1/models entry."""
+    architecture = _listed_architecture(status_entry.get("model_type"))
+    if architecture is None:
+        return {}
+    fields: dict = {"architecture": architecture}
+    if "text" not in architecture.output_modalities:
+        return fields
+    efforts = []
+    if settings is None or settings.enable_thinking is not False:
+        efforts = [
+            "none" if level == "off" else level
+            for level in reasoning_levels(status_entry)
+            if level != "on"
+        ]
+    fields["context_length"] = get_max_context_window(model_id)
+    fields["max_output_tokens"] = _resolve_max_tokens(
+        None, settings, _get_ocr_defaults(status_entry["id"])
+    )
+    fields["supported_parameters"] = (
+        ["tools", "reasoning_effort"] if efforts else ["tools"]
+    )
+    if efforts:
+        fields["reasoning"] = ModelReasoning(supported_efforts=efforts)
+    return fields
+
+
 async def _list_visible_models() -> list[ModelInfo]:
     models = []
     favorite_ids: set[str] = set()
 
     if _server_state.engine_pool is not None:
         status = _server_state.engine_pool.get_status()
+        status_by_id = {m["id"]: m for m in status["models"]}
         model_types = {m["id"]: m.get("model_type") for m in status["models"]}
         settings_manager = _server_state.settings_manager
 
@@ -4074,6 +4129,7 @@ async def _list_visible_models() -> list[ModelInfo]:
                     owned_by="omlx",
                     model_type=m.get("model_type"),
                     max_model_len=get_max_context_window(model_id),
+                    **_listing_capabilities(m, model_id, ms),
                 )
             )
             extra_ids = (
@@ -4111,6 +4167,11 @@ async def _list_visible_models() -> list[ModelInfo]:
                         owned_by="omlx",
                         model_type=model_types.get(source_model_id),
                         max_model_len=get_max_context_window(profile_model_id),
+                        **_listing_capabilities(
+                            status_by_id[source_model_id],
+                            profile_model_id,
+                            get_model_settings_for_request(profile_model_id),
+                        ),
                     )
                 )
                 existing_ids.add(profile_model_id)
@@ -4164,6 +4225,9 @@ async def _list_visible_models() -> list[ModelInfo]:
                         anthropic_family_tier=CLAUDE_DESKTOP_TIER_FAMILY.get(slot_id),
                         is_family_default=True,
                         max_tokens=max_tokens,
+                        **_listing_capabilities(
+                            status_by_id[tier_model], tier_model, tier_ms
+                        ),
                     )
                 )
                 existing_ids.add(slot_id)
@@ -4172,12 +4236,22 @@ async def _list_visible_models() -> list[ModelInfo]:
         m.id == MARKITDOWN_MODEL_ID for m in models
     ):
         models.append(
-            ModelInfo(id=MARKITDOWN_MODEL_ID, owned_by="omlx", model_type="markitdown")
+            ModelInfo(
+                id=MARKITDOWN_MODEL_ID,
+                owned_by="omlx",
+                model_type="markitdown",
+                architecture=_listed_architecture("markitdown"),
+            )
         )
 
     if macos_say.enabled(_server_state.global_settings):
         models.append(
-            ModelInfo(id=macos_say.MODEL_ID, owned_by="omlx", model_type="audio_tts")
+            ModelInfo(
+                id=macos_say.MODEL_ID,
+                owned_by="omlx",
+                model_type="audio_tts",
+                architecture=_listed_architecture("audio_tts"),
+            )
         )
 
     # Favorites first; stable sort keeps alphabetical order within groups.

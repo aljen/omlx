@@ -1370,6 +1370,128 @@ class TestExposedProfileModels:
         }
 
     @pytest.mark.asyncio
+    async def test_v1_models_lists_openrouter_capabilities(self, manager):
+        import omlx.server as server_module
+
+        class Pool(self._FakePool):
+            def get_status(self):
+                return {
+                    "models": [
+                        {
+                            "id": "qwen4",
+                            "model_type": "vlm",
+                            "config_model_type": "qwen4_moe",
+                        },
+                        {
+                            "id": "toggle",
+                            "model_type": "llm",
+                            "config_model_type": "qwen3",
+                            "thinking_default": True,
+                        },
+                        {"id": "plain", "model_type": "llm", "config_model_type": "llama"},
+                        {
+                            "id": "embed",
+                            "model_type": "embedding",
+                            "config_model_type": "bert",
+                        },
+                    ]
+                }
+
+        for model_id in ("qwen4", "toggle", "plain"):
+            manager.set_settings(
+                model_id, ModelSettings(max_context_window=65536, max_tokens=4096)
+            )
+        server_module._server_state.engine_pool = Pool()
+
+        response = await server_module.list_models(True)
+
+        data = json.loads(bytes(response.body))["data"]
+        listed = {
+            m["id"]: {k: v for k, v in m.items() if k not in ("created", "object")}
+            for m in data
+        }
+        chat = {
+            "owned_by": "omlx",
+            "max_model_len": 65536,
+            "context_length": 65536,
+            "max_output_tokens": 4096,
+        }
+        assert listed == {
+            "qwen4": {
+                **chat,
+                "id": "qwen4",
+                "model_type": "vlm",
+                "architecture": {
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["text"],
+                },
+                "supported_parameters": ["tools", "reasoning_effort"],
+                "reasoning": {"supported_efforts": ["none", "low", "high", "xhigh"]},
+            },
+            "toggle": {
+                **chat,
+                "id": "toggle",
+                "model_type": "llm",
+                "architecture": {
+                    "input_modalities": ["text"],
+                    "output_modalities": ["text"],
+                },
+                "supported_parameters": ["tools", "reasoning_effort"],
+                "reasoning": {"supported_efforts": ["none"]},
+            },
+            "plain": {
+                **chat,
+                "id": "plain",
+                "model_type": "llm",
+                "architecture": {
+                    "input_modalities": ["text"],
+                    "output_modalities": ["text"],
+                },
+                "supported_parameters": ["tools"],
+            },
+            "embed": {
+                "id": "embed",
+                "owned_by": "omlx",
+                "model_type": "embedding",
+                "max_model_len": 32768,
+                "architecture": {
+                    "input_modalities": ["text"],
+                    "output_modalities": ["embeddings"],
+                },
+            },
+        }
+
+    @pytest.mark.asyncio
+    async def test_v1_models_lists_no_efforts_for_thinking_off_profile(self, manager):
+        import omlx.server as server_module
+
+        class Pool(self._FakePool):
+            def get_status(self):
+                return {
+                    "models": [
+                        {
+                            "id": "qwen-base",
+                            "model_type": "vlm",
+                            "config_model_type": "qwen4_moe",
+                        }
+                    ]
+                }
+
+        self._save_exposed_profile(manager, {"enable_thinking": False})
+        server_module._server_state.engine_pool = Pool()
+
+        response = await server_module.list_models(True)
+
+        data = json.loads(bytes(response.body))["data"]
+        listed = {m["id"]: m for m in data}
+        assert listed["qwen-base"]["reasoning"] == {
+            "supported_efforts": ["none", "low", "high", "xhigh"]
+        }
+        profile = listed["qwen-base:thinking"]
+        assert profile["supported_parameters"] == ["tools"]
+        assert "reasoning" not in profile
+
+    @pytest.mark.asyncio
     async def test_v1_models_advertises_alias_form_for_exposed_profiles(self, manager):
         """With a base-model alias set, the catalog lists <alias>:<profile> —
         consistent with the base model being listed under its alias."""
